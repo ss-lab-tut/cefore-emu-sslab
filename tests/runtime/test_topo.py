@@ -1,7 +1,7 @@
 """Behavior tests for src.runtime.topo.
 
 Slice 1 covers only the pure combinatorial helpers (max_possible_links,
-min_required_links, min_required_switches) that back CLI validation of
+min_required_links) that back CLI validation of
 --hosts/--switch-capacity combinations. Slice 2 (below) adds classes
 covering SimpleLinkTopo/LineTopo/MeshTopo instantiation.
 
@@ -43,7 +43,6 @@ from src.runtime.topo import (
     SimpleLinkTopo,
     max_possible_links,
     min_required_links,
-    min_required_switches,
 )
 
 
@@ -67,22 +66,6 @@ class TestMinRequiredLinks:
 
     def test_single_host_needs_zero_links(self):
         assert min_required_links(1) == 0
-
-
-class TestMinRequiredSwitches:
-    def test_divides_hosts_across_switch_capacity_rounding_up(self):
-        # 5 hosts at capacity 2 need 3 switches (2+2+1), not floor(5/2)=2.
-        assert min_required_switches(5, 2) == 3
-
-    def test_hosts_evenly_divisible_by_capacity_needs_no_extra_switch(self):
-        assert min_required_switches(6, 2) == 3
-
-    def test_returns_at_least_one_switch_even_for_zero_hosts(self):
-        assert min_required_switches(0, 2) == 1
-
-    def test_switch_capacity_below_two_raises_value_error(self):
-        with pytest.raises(ValueError, match="switch_capacity must be at least 2"):
-            min_required_switches(5, 1)
 
 
 # ---------------------------------------------------------------------------

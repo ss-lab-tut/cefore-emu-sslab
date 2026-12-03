@@ -4,33 +4,6 @@ import heapq
 from collections import deque
 
 
-class UnionFind:
-    """Union-Find data structure for connectivity tracking."""
-
-    def __init__(self, n):
-        self.parent = list(range(n))
-        self.size = [1] * n
-
-    def find(self, x):
-        while x != self.parent[x]:
-            self.parent[x] = self.parent[self.parent[x]]
-            x = self.parent[x]
-        return x
-
-    def connected(self, a, b):
-        return self.find(a) == self.find(b)
-
-    def union(self, a, b):
-        ra, rb = self.find(a), self.find(b)
-        if ra == rb:
-            return False
-        if self.size[ra] < self.size[rb]:
-            ra, rb = rb, ra
-        self.parent[rb] = ra
-        self.size[ra] += self.size[rb]
-        return True
-
-
 def shortest_path(
     graph, source, target, banned_edges=None, banned_nodes=None, weight_fn=None
 ):

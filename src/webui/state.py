@@ -113,22 +113,6 @@ class DashboardState:
                 "rate":    rate,
             })
 
-    def record_launch(self, op_type: str, host: int, uri: str) -> None:
-        """Record put/pub launch (fire-and-forget; result unknown at launch time)."""
-        with self._lock:
-            if len(self._operations) >= self.MAX_OPERATIONS:
-                del self._operations[0]
-            self._operations.append({
-                "ts":         None,
-                "op_type":    op_type,  # "put" or "pub"
-                "host":       host,
-                "uri":        uri,
-                "success":    None,
-                "exit_code":  None,
-                "down_hosts": [],
-                "phase":      None,
-            })
-
     # ------------------------------------------------------------------ #
     # Snapshot (called from Flask thread)                                 #
     # ------------------------------------------------------------------ #

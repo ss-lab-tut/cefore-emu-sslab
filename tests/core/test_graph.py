@@ -2,7 +2,6 @@
 
 
 from src.core.graph import (
-    UnionFind,
     compute_distances,
     dijkstra_all,
     k_shortest_paths,
@@ -10,43 +9,6 @@ from src.core.graph import (
     select_k_centers,
     shortest_path,
 )
-
-
-# ── UnionFind ──
-
-
-class TestUnionFind:
-    def test_initially_disconnected(self):
-        uf = UnionFind(3)
-        assert not uf.connected(0, 1)
-        assert not uf.connected(1, 2)
-
-    def test_union_connects(self):
-        uf = UnionFind(3)
-        assert uf.union(0, 1) is True
-        assert uf.connected(0, 1)
-
-    def test_transitivity(self):
-        uf = UnionFind(3)
-        uf.union(0, 1)
-        uf.union(1, 2)
-        assert uf.connected(0, 2)
-
-    def test_union_already_connected_returns_false(self):
-        uf = UnionFind(2)
-        uf.union(0, 1)
-        assert uf.union(0, 1) is False
-
-    def test_path_compression(self):
-        uf = UnionFind(5)
-        uf.union(0, 1)
-        uf.union(1, 2)
-        uf.union(2, 3)
-        uf.union(3, 4)
-        # After find, all should point closer to root
-        root = uf.find(4)
-        assert uf.find(0) == root
-        assert uf.find(2) == root
 
 
 # ── shortest_path ──

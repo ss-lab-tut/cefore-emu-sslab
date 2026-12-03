@@ -353,37 +353,6 @@ class TestDashboardStateRecordOperation:
 
 
 # ------------------------------------------------------------------ #
-# DashboardState.record_launch()                                       #
-# ------------------------------------------------------------------ #
-
-class TestDashboardStateRecordLaunch:
-    """record_launch logs a fire-and-forget put/pub launch (result unknown yet)."""
-
-    def test_record_launch_appends_launch_shaped_operation_with_success_none(self):
-        ds = make_dashboard()
-        ds.record_launch("put", host=1, uri="ccnx:/test/example")
-        op = ds._operations[-1]
-        assert op["op_type"] == "put"
-        assert op["host"] == 1
-        assert op["uri"] == "ccnx:/test/example"
-        # success is unknown at launch time -- distinct from a completed
-        # operation's True/False, and must not be counted by the rate calc
-        assert op["success"] is None
-        assert op["ts"] is None
-        assert op["exit_code"] is None
-        assert op["down_hosts"] == []
-        assert op["phase"] is None
-
-    def test_record_launch_evicts_oldest_operation_at_max_operations_capacity(self):
-        ds = make_dashboard()
-        ds.MAX_OPERATIONS = 1  # avoid inserting 1000 real launches to hit the class default
-        ds.record_launch("put", host=0, uri="a")
-        ds.record_launch("pub", host=1, uri="b")
-        assert len(ds._operations) == 1
-        assert ds._operations[0]["uri"] == "b"
-
-
-# ------------------------------------------------------------------ #
 # DashboardState.snapshot()                                            #
 # ------------------------------------------------------------------ #
 
@@ -416,7 +385,7 @@ class TestDashboardStateSnapshot:
         ds = make_dashboard()
         ds.MAX_OPERATIONS = 10_000  # keep every sample; only the snapshot slice is under test
         for i in range(250):
-            ds.record_launch("put", host=0, uri=f"u{i}")
+            ds.record_operation({"op_type": "put", "host": 0, "uri": f"u{i}"})
         snap = ds.snapshot()
         assert len(snap["operations"]) == 200
         assert snap["operations"][0]["uri"] == "u50"

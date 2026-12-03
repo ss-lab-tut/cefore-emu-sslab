@@ -6,7 +6,6 @@ from src.runtime.daemon_logs import (
     HostLogScope,
     cleanup_stale_cefnetd_log,
     cleanup_stale_csmgrd_log,
-    cleanup_stale_daemon_logs,
     collect_daemon_logs,
     read_csmgr_port_num,
     read_local_sock_id,
@@ -327,47 +326,27 @@ def test_daemon_logs_import_does_not_load_mininet_modules() -> None:
     assert result.returncode == 0
 
 
-def test_cleanup_stale_daemon_logs_unlinks_existing_logs_and_ignores_missing(
-    tmp_path: Path, monkeypatch
-) -> None:
-    tmp_dir = tmp_path / "tmp"
-    tmp_dir.mkdir()
-    node_dir = tmp_path / "h0"
-    node_dir.mkdir()
-    (node_dir / "cefnetd.conf").write_text("LOCAL_SOCK_ID=0\n", encoding="utf-8")
-    cefnetd_log = tmp_dir / "cefnetd_9695_0.log"
-    cefnetd_log.write_text("old\n", encoding="utf-8")
-    monkeypatch.setattr("src.runtime.daemon_logs._TMP_DIR", tmp_dir)
-
-    cleanup_stale_daemon_logs(HostLogScope(0, node_dir, True))
-
-    assert not cefnetd_log.exists()
-
-
-def test_cleanup_stale_daemon_logs_removes_csmgrd_default_and_configured_ports(
+def test_cleanup_stale_csmgrd_log_ignores_missing_default_port_log(
     tmp_path: Path, monkeypatch
 ) -> None:
     tmp_dir = tmp_path / "tmp"
     tmp_dir.mkdir()
     node_dir = tmp_path / "h1"
     node_dir.mkdir()
-    (node_dir / "cefnetd.conf").write_text("LOCAL_SOCK_ID=1\n", encoding="utf-8")
     (node_dir / "csmgrd.conf").write_text(
         "PORT_NUM=8000\nLOCAL_SOCK_ID=cache1\n", encoding="utf-8"
     )
-    default_log = tmp_dir / "csmgrd_9799_cache1.log"
     configured_log = tmp_dir / "csmgrd_8000_cache1.log"
-    default_log.write_text("default\n", encoding="utf-8")
     configured_log.write_text("configured\n", encoding="utf-8")
     monkeypatch.setattr("src.runtime.daemon_logs._TMP_DIR", tmp_dir)
 
-    cleanup_stale_daemon_logs(HostLogScope(1, node_dir, True))
+    cleanup_stale_csmgrd_log(node_dir, 1)
 
-    assert not default_log.exists()
+    assert not (tmp_dir / "csmgrd_9799_cache1.log").exists()
     assert not configured_log.exists()
 
 
-def test_cleanup_stale_daemon_logs_ignores_unlink_oserror(
+def test_cleanup_stale_cefnetd_log_ignores_unlink_oserror(
     tmp_path: Path, monkeypatch
 ) -> None:
     tmp_dir = tmp_path / "tmp"
@@ -384,7 +363,9 @@ def test_cleanup_stale_daemon_logs_ignores_unlink_oserror(
 
     monkeypatch.setattr(Path, "unlink", fail_unlink)
 
-    cleanup_stale_daemon_logs(HostLogScope(0, node_dir, False))
+    cleanup_stale_cefnetd_log(node_dir, 0)
+
+    assert cefnetd_log.exists()
 
 
 def test_stale_cleanup_helpers_target_each_daemon_independently(

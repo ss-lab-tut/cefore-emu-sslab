@@ -43,13 +43,6 @@ class LineTopo(Topo):
             self.addLink(switch_nodes[idx], host_nodes[idx + 1])
 
 
-def min_required_switches(host_num, switch_capacity):
-    """Minimum switches needed to connect all hosts (spanning tree assumption)."""
-    if switch_capacity < 2:
-        raise ValueError("switch_capacity must be at least 2")
-    return max(1, (host_num + switch_capacity - 1) // switch_capacity)
-
-
 class MeshTopo(Topo):
     """Mesh topology with random host-to-host connections via switches."""
 
