@@ -3,7 +3,6 @@
 import pytest
 
 from src.core.fib import (
-    LinkSubnet,
     Route,
     build_graph_and_subnets,
     compute_fib,
@@ -15,14 +14,6 @@ from src.core.fib import (
 
 
 # ── dataclass tests ──
-
-
-def test_link_subnet_creation():
-    ls = LinkSubnet(node_a=0, node_b=1, subnet=5)
-    assert ls.node_a == 0
-    assert ls.node_b == 1
-    assert ls.subnet == 5
-    assert ls == LinkSubnet(0, 1, 5)
 
 
 def test_route_creation():

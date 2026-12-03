@@ -9,15 +9,6 @@ from .topology import TopologyModel
 
 
 @dataclass
-class LinkSubnet:
-    """Represents a link's subnet information."""
-
-    node_a: int
-    node_b: int
-    subnet: int
-
-
-@dataclass
 class Route:
     """A single FIB route entry."""
 

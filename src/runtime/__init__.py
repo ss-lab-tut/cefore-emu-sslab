@@ -25,7 +25,6 @@ _EXPORT_MODULES = {
     "kill_cef_processes": ".cleanup",
     # template
     "update_local_sock_id": ".template",
-    "update_node_name": ".template",
     "read_port_num": ".cefore_conf",
     "cleanup_cefnetd_socket": ".cefore",
     "provision_node_dirs": ".template",
@@ -103,7 +102,6 @@ __all__ = [
     "kill_cef_processes",
     # template
     "update_local_sock_id",
-    "update_node_name",
     "read_port_num",
     "cleanup_cefnetd_socket",
     "provision_node_dirs",

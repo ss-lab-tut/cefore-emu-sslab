@@ -86,13 +86,6 @@ def collect_daemon_logs(run_dir: Path, scopes: list[HostLogScope]) -> list[str]:
     return warnings
 
 
-def cleanup_stale_daemon_logs(scope: HostLogScope) -> None:
-    """Remove old /tmp daemon logs that Cefore would otherwise append to."""
-    cleanup_stale_cefnetd_log(scope.node_dir, scope.idx)
-    if scope.has_csmgrd:
-        cleanup_stale_csmgrd_log(scope.node_dir, scope.idx)
-
-
 def cleanup_stale_cefnetd_log(node_dir: str | Path, idx: int) -> None:
     """Remove the stale cefnetd /tmp log for a host before cefnetd starts."""
     node_path = Path(node_dir)
