@@ -19,13 +19,13 @@ into a test -- do not assume a new tuple works without the same check.
 
 Two MeshTopo branches are intentionally NOT covered here (see
 peppy-zooming-bee.md's exclusion list, Codex-verified unreachable with
-real RNG): switch_use_all's "no hosts available" (topo.py:172) and "could
-not reach requested switch count" (topo.py:196/198) warnings -- the heap
+real RNG): switch_use_all's "no hosts available" (topo.py:164) and "could
+not reach requested switch count" (topo.py:188/190) warnings -- the heap
 is seeded from every host and each extra-switch iteration always manages
 to place at least one host, so the target switch count is always reached
 when extra_switches > 0. Also "all hosts must have degree >=1"
-(topo.py:83-84) -- the host_degree_min/max validation above it (topo.py
-:70-71) already rejects any range that could produce a zero degree, so
+(topo.py:75-76) -- the host_degree_min/max validation above it (topo.py
+:62-63) already rejects any range that could produce a zero degree, so
 that guard can only be reached via a hand-crafted fake rng, which is not
 worth the complexity for a defensive check that can never fire in
 practice.
