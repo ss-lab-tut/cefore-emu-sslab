@@ -257,11 +257,11 @@ def test_integral_float_lifetimes_go_to_the_runner_as_integers(
     assert (put["success"], put["exit_code"]) == (True, 0)
 
 
-def test_fractional_lifetime_falls_back_to_the_cli_path(
+def test_fractional_lifetime_goes_to_the_runner_as_cefputfiles_atoi_reads_it(
     tmp_path, runner_bin, requests_file
 ):
-    # The runner takes whole seconds only; rounding 10.5 would change what
-    # the event asks for, so the put keeps its CLI meaning instead.
+    # The CLI path hands cefputfile "10.5", which its atoi reads as 10; the
+    # runner refuses floats, so the client sends the 10 cefputfile would use.
     fake = FakeCommandRunner()
     runner, sink = _content_runner(tmp_path, runner_bin, fake=fake)
     runner.start()
@@ -269,12 +269,11 @@ def test_fractional_lifetime_falls_back_to_the_cli_path(
     runner.submit("put", {"host": 1, "uri": URI, "cache_time": 1.5})
     assert runner.wait_all(timeout=10) is True
     runner.stop()
-    assert not requests_file.exists()
-    assert [
-        (run["argv"][0], _cli_flag(run["argv"], "-e"), _cli_flag(run["argv"], "-t"))
-        for run in fake.runs
-    ] == [("cefputfile", "10.5", "3000"), ("cefputfile", "3000", "1.5")]
-    assert len(sink.of_type("put")) == 2
+    assert fake.runs == []
+    assert sorted(
+        (r["node"], r["expiry"], r["cache_time"]) for r in _requests(requests_file)
+    ) == [("h0", 10, 3000), ("h1", 3000, 1)]
+    assert [p["success"] for p in sink.of_type("put")] == [True, True]
 
 
 # ---------------------------------------------------------------------------

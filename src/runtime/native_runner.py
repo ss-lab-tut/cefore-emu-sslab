@@ -26,6 +26,7 @@ from __future__ import annotations
 import enum
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -130,37 +131,37 @@ class NativeOp:
         return self.request["deadline_ms"] / 1000.0
 
 
-def _is_fractional(value: Any) -> bool:
-    """True for a float that no whole number equals (10.5, not 3000.0)."""
-    return isinstance(value, float) and not value.is_integer()
-
-
 def cli_only_options(op_type: str, event: dict) -> list[str]:
-    """Return the event's options that only the CLI path can honor.
-
-    These are flags the runner lacks, plus a fractional value in a field the
-    runner takes as a whole number. 2026-12-08 review fix: ``expiry: 10.5``
-    passes validation and the CLI path hands "10.5" to cefputfile, but the
-    runner refused every such put. Rounding it here would change what the
-    event asks for, so the event runs on the CLI path, like valid_algo.
-    """
-    flags = [
+    """Return the event's options that only the CLI path can honor: flags
+    the runner has no field for."""
+    return [
         key
         for key in _CLI_ONLY_OPTIONS.get(op_type, ())
         if event.get(key) not in (None, False)
     ]
-    fractional = [key for key in _INTEGER_FIELDS if _is_fractional(event.get(key))]
-    return flags + fractional
+
+
+_LEADING_INT = re.compile(r"\s*[+-]?\d+")
+
+
+def _atoi(value: float) -> int:
+    """What C's atoi makes of str(value): its leading integer, else 0."""
+    match = _LEADING_INT.match(str(value))
+    return int(match.group()) if match else 0
 
 
 def _wire_value(key: str, value: Any) -> Any:
-    """Send an integral float (3000.0) in an i64 field as the integer it is.
+    """Send a float in an i64 field as the integer the CLI tool would read.
 
-    A fractional one never gets here: cli_only_options keeps that event on
-    the CLI path.
+    The CLI path passes every option as str(value), and the Cefore tools read
+    whole-number flags with atoi, so "3000.0" means 3000 and "10.5" means 10
+    there. The runner refuses a float in these fields, so the client sends
+    that integer. 2026-12-17 fix: a fractional put expiry/cache_time used to
+    stay on the CLI path, on the belief that the runner could not mean the
+    same thing; cefputfile truncates it too, so both paths now send 10.
     """
-    if key in _INTEGER_FIELDS and isinstance(value, float) and value.is_integer():
-        return int(value)
+    if key in _INTEGER_FIELDS and isinstance(value, float):
+        return _atoi(value)
     return value
 
 
