@@ -62,6 +62,12 @@ def with_put_defaults(event):
 # The file a pubsub_pub publishes when the event names none, on both paths.
 PUB_DEFAULT_FILE = "./sample-putfile"
 
+# How long wait_all still waits, past its deadline, for subs it ended at that
+# deadline to report. The runner answers an end line within milliseconds;
+# the CLI path likewise records a cefsubfile it kills then only once it has
+# exited, which _terminate_proc allows up to 2 s.
+_END_REPORT_GRACE_S = 2.0
+
 # The CLI tool each content op runs as; its name is also the op's log name
 # (content_log_name), which the native path keeps for its records.
 _LOG_COMMANDS = {
@@ -223,6 +229,7 @@ class ContentOperationRunner:
     def wait_all(self, timeout=None):
         """Wait for queued and pending operations until a batch deadline."""
         deadline = time.monotonic() + timeout if timeout is not None else None
+        reported_by = None if deadline is None else deadline + _END_REPORT_GRACE_S
         completed = True
         with self._queue.all_tasks_done:
             while self._queue.unfinished_tasks:
@@ -259,7 +266,7 @@ class ContentOperationRunner:
                 )
             native_left = frozenset(e["op_id"] for e in leftovers if "op_id" in e)
             if self._native is not None and not self._native.wait(
-                deadline, native_left | waiting
+                reported_by if reaped else deadline, native_left | waiting
             ):
                 completed = False
             if not self._wait_for_reapers(deadline):
@@ -270,7 +277,7 @@ class ContentOperationRunner:
             reaped = reaped or bool(leftovers)
             if not waiting or not completed:
                 break
-        if self._native is not None and not self._native.wait(deadline):
+        if self._native is not None and not self._native.wait(reported_by):
             completed = False
             self._cancel_everything()
         if reaped and deadline is not None and time.monotonic() >= deadline:

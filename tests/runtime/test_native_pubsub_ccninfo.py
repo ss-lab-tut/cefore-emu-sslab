@@ -571,6 +571,22 @@ def test_subs_listen_until_their_wait_is_over_claimed_or_not(
     assert _ended_ms(unclaimed, submitted_ms) >= 400
 
 
+def test_a_sub_ended_at_the_wait_all_deadline_still_reports(tmp_path, runner_bin):
+    # The CLI path records a cefsubfile it kills at the deadline once it has
+    # exited; a native sub ended then is answered a moment later, and its
+    # record comes from that answer, not from cancelling the runner.
+    runner, sink = _runner(tmp_path, runner_bin)
+    runner.start()
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 5}})
+    assert runner.wait_all(timeout=0.3) is False
+    runner.stop()
+
+    (sub,) = sink.of_type("sub")
+    assert (sub["success"], sub["exit_code"]) == (True, -15)
+    log_lines = Path(sub["log_file"]).read_text().splitlines()
+    assert json.loads(log_lines[0])["id"] == "event-1"
+
+
 def test_pubs_claim_the_pending_subs_of_their_uri_on_either_path(
     tmp_path, runner_bin, requests_file
 ):
