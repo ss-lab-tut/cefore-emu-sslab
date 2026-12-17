@@ -507,6 +507,34 @@ def test_an_end_line_ends_a_sub_and_is_answered_apart_from_results(
     assert logged == []
 
 
+def test_an_older_runner_refusing_end_lines_is_reported_once(
+    tmp_path, runner_bin, monkeypatch
+):
+    # A runner built before the end op rejects its name, so no sub ends
+    # before its deadline_ms; that is worth one loud line, not one per sub.
+    monkeypatch.setenv("FAKE_RUNNER_END", "unknown")
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    logged = []
+    monkeypatch.setattr(native_runner, "info", logged.append)
+    for op_id in ("s1", "s2"):
+        client.submit(_sub_op(outcomes, op_id, 1, tmp_path))
+        client.end(op_id)
+    # Answered after both end lines, so both answers are read once it is.
+    client.submit(outcomes.op("g1", 2, tmp_path=tmp_path))
+    assert client.wait(time.monotonic() + 5, besides=frozenset({"s1", "s2"})) is True
+    reported = list(logged)
+    client.cancel()
+
+    assert reported == [
+        f"[WARN] native_runner: {runner_bin} predates the end op (bad request: "
+        "unknown variant `end`, expected one of `get`, `put`, `pub`, `sub`, "
+        "`ccninfo`); native subs run until their deadline_ms. Rebuild "
+        "ceforeemu-runner from current ferrocef.\n"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # deadline, cancel, crash, lost lines
 # ---------------------------------------------------------------------------

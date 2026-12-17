@@ -186,6 +186,10 @@ _CLOSE_TIMEOUT_S = 5.0
 
 LOG_PREFIX = "[ceforeemu-runner]"
 
+# How a runner built before the end op answers an end line: it rejects the
+# op name like any other it does not know.
+_END_UNKNOWN = "bad request: unknown variant `end`"
+
 
 @dataclass(frozen=True)
 class NativeOutcome:
@@ -518,6 +522,9 @@ class NativeRunnerClient:
         self._lines_ready = threading.Condition()
         self._reader: threading.Thread | None = None
         self._writer: threading.Thread | None = None
+        # Whether a runner that predates the end op has been reported. Only
+        # the reader thread touches it.
+        self._end_unknown_reported = False
 
     # ------------------------------------------------------------------
     # caller API
@@ -808,15 +815,36 @@ class NativeRunnerClient:
                     )
                     return
         if entry is None:
-            # The answer to an end line. A refusal only means the sub ended
-            # on its own first; its result records it either way.
-            if result.get("ok") is not True:
-                info(f"[native_runner] {op_id}: {result.get('error')}\n")
+            self._end_answered(op_id, result)
             return
         if result.get("ok") is not True:
             info(f"[native_runner] {op_id} failed: {result.get('error')}\n")
         text = line.decode(errors="replace").strip()
         self._finish(entry.op, outcome_from_result(result, text), sent=True)
+
+    def _end_answered(self, end_id: str, result: dict[str, Any]) -> None:
+        """Log why the runner refused an end line, if it did.
+
+        A refusal changes nothing here: the sub's own result records it.
+        """
+        if result.get("ok") is True:
+            return
+        error = result.get("error")
+        if isinstance(error, str) and error.startswith(_END_UNKNOWN):
+            # Every later end gets the same answer, so once is enough, but
+            # loudly: no sub then ends before its one-day deadline_ms, so
+            # wait_all waits for its own deadline instead.
+            if not self._end_unknown_reported:
+                self._end_unknown_reported = True
+                info(
+                    f"[WARN] native_runner: {self._binary} predates the end op "
+                    f"({error}); native subs run until their deadline_ms. "
+                    "Rebuild ceforeemu-runner from current ferrocef.\n"
+                )
+            return
+        # Most often the sub had already ended (its face broke) when the end
+        # line arrived.
+        info(f"[native_runner] {end_id} refused: {error}\n")
 
     def _release_locked(self, op: NativeOp) -> None:
         """Free a sent op's host slot and exclusive key, then send what they

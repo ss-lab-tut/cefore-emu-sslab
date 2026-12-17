@@ -26,6 +26,8 @@ FAKE_RUNNER_ERROR    the error a failed op reports (default "fake failure")
 FAKE_RUNNER_CCNINFO_STDOUT  file whose text a ccninfo prints as its stdout
                      (default: one NO_ERROR reply from h2); fail mode prints
                      the header line only
+FAKE_RUNNER_END      unknown: answer every end line as a runner built before
+                     the end op does, rejecting its op name, and end nothing
 
 Like the real runner (its *Wire structs' i64 fields), a request whose
 whole-number field is not a JSON integer fails with the runner's "bad
@@ -62,6 +64,7 @@ PUB_DELIVERED = os.environ.get("FAKE_RUNNER_PUB_DELIVERED", "1") != "0"
 SUB = os.environ.get("FAKE_RUNNER_SUB", "ok")
 CCNINFO_STDOUT = os.environ.get("FAKE_RUNNER_CCNINFO_STDOUT")
 ERROR = os.environ.get("FAKE_RUNNER_ERROR")
+END = os.environ.get("FAKE_RUNNER_END")
 
 # The wire fields ceforeemu-runner deserializes as i64; serde rejects a JSON
 # float there even when it is integral (3000.0).
@@ -185,6 +188,14 @@ def _publish(request):
 
 def _end(request):
     """Answer an end line, ending the sub it names if one is in flight."""
+    if END == "unknown":
+        _refuse(
+            {**request, "node": None, "uri": None},
+            time.time() * 1000.0,
+            "bad request: unknown variant `end`, expected one of "
+            "`get`, `put`, `pub`, `sub`, `ccninfo`",
+        )
+        return
     target = request["target"]
     with _lock:
         sub = _subs.get(target)
@@ -213,9 +224,8 @@ def _out_dir_in_use(sub_request):
 
 
 def _refuse(request, received_at_ms, error):
-    """Answer an op that fails before its face opens."""
+    """Answer a line that fails before any face opens."""
     with _lock:
-        _journal("done", request)
         _emit(
             json.dumps(
                 {
@@ -295,6 +305,7 @@ def main():
             if in_use:
                 with _lock:
                     _journal("recv", request)
+                    _journal("done", request)
                 _refuse(
                     request, received_at_ms, "open out_dir: in use by a sub in flight"
                 )
