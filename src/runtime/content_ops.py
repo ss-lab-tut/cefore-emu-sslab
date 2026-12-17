@@ -28,6 +28,7 @@ from .command_runner import MininetCommandRunner
 from .native_runner import (
     NATIVE_OP_DEADLINE_MS,
     NATIVE_OP_TYPES,
+    NATIVE_SUB_DEADLINE_MS,
     NativeOp,
     NativeOutcome,
     NativeRunnerClient,
@@ -86,6 +87,10 @@ class _NativePlan:
     conf_dir: str | None = None
     # See NativeOp.exclusive.
     exclusive: str | None = None
+    # See NativeOp.slot.
+    slot: bool = True
+    # Called with the op's id once it has been submitted.
+    then: Callable[[str], None] | None = None
 
 
 class ContentOperationRunner:
@@ -95,9 +100,12 @@ class ContentOperationRunner:
 
     Pub/sub ordering:
       - pubsub_sub events spawn cefsubfile immediately and store the pending handle.
-      - pubsub_pub events apply the startup grace delay, then run cefpubfile,
-        then wait for all pending subscriber processes for the same URI and record
-        results via the ResultsSink.
+      - pubsub_pub events apply the startup grace delay, then claim every
+        pending sub of the URI, run cefpubfile, then end each claimed sub
+        (cefsubfile never ends on its own) once its wait is over, and record
+        results via the ResultsSink. Subs no pub claimed end at wait_all
+        (once their wait is over) or stop. A native sub is pending the same
+        way and is ended at the same moments, with the runner's end line.
 
     get events run cefgetfile and record results.
     put events run cefputfile and record a put Verdict row (exit code only).
@@ -167,15 +175,15 @@ class ContentOperationRunner:
         # threads while the scheduler submits too; next() on a count is one
         # C call, so two threads never draw the same id.
         self._native_ids = itertools.count(1)
-        # uri -> deadlines (time.monotonic()) of native subs no pub has
-        # claimed yet. A pub's deadline is set by the subs waiting on its URI
-        # (_pub_deadline), whichever path either runs on.
-        self._native_sub_deadlines = {}
         # Native pubs still in their startup grace. wait_all() waits for
         # them, and _grace_over() submits under this lock so a cancel taken
         # under it stops every pub that has not been submitted yet.
         self._graced_pubs = 0
         self._grace_cond = threading.Condition()
+        # Threads ending the subs a native pub claimed (_reap_in_background).
+        # wait_all() and stop() wait for them: they record CLI subs.
+        self._reapers = 0
+        self._reap_cond = threading.Condition()
 
     def start(self):
         """Start the background worker thread (and the native runner, if set)."""
@@ -221,33 +229,41 @@ class ContentOperationRunner:
                 lambda: self._graced_pubs == 0, timeout=grace_left
             ):
                 completed = False
-        if self._native is not None and not self._native.wait(deadline):
+        # No pub can claim a sub any more. The subs left over end once every
+        # other op is done, as the CLI path waits for its leftovers last.
+        with self._pending_subs_lock:
+            leftovers = [e for entries in self._pending_subs.values() for e in entries]
+            self._pending_subs.clear()
+        native_left = frozenset(e["op_id"] for e in leftovers if "op_id" in e)
+        if self._native is not None and not self._native.wait(deadline, native_left):
+            completed = False
+        if not self._wait_for_reapers(deadline):
             completed = False
         if not completed:
-            self._cancel()
-            self._discard_queued_items()
-            if self._native is not None:
-                # Same contract as the CLI worker: queued ops are dropped and
-                # in-flight ones end recorded as cancelled.
-                self._native.cancel()
+            self._cancel_everything()
 
-        # Also wait for any leftover pending subs (no matching pub arrived).
-        with self._pending_subs_lock:
-            leftovers = []
-            for uri, entries in list(self._pending_subs.items()):
-                leftovers.extend(entries)
-            self._pending_subs.clear()
-        for item in leftovers:
-            item_deadline = item["deadline"]
-            if deadline is not None:
-                item_deadline = min(item_deadline, deadline)
-            result = self._runner.wait(
-                item["handle"], deadline=item_deadline, cancel_event=self._cancel_event
-            )
-            self.record_sub_result(item, result)
-            if deadline is not None and time.monotonic() >= deadline:
-                completed = False
+        self._reap_subs(leftovers, cap=deadline)
+        if self._native is not None and not self._native.wait(deadline):
+            completed = False
+            self._cancel_everything()
+        if leftovers and deadline is not None and time.monotonic() >= deadline:
+            completed = False
         return completed
+
+    def _cancel_everything(self):
+        """Drop what has not started and cancel what runs, on both paths."""
+        self._cancel()
+        self._discard_queued_items()
+        if self._native is not None:
+            # Same contract as the CLI worker: queued ops are dropped and
+            # in-flight ones end recorded as cancelled.
+            self._native.cancel()
+
+    def _wait_for_reapers(self, deadline):
+        """Wait until no claimed sub is left to end, or ``deadline`` passes."""
+        left = None if deadline is None else max(0.0, deadline - time.monotonic())
+        with self._reap_cond:
+            return self._reap_cond.wait_for(lambda: self._reapers == 0, timeout=left)
 
     def stop(self):
         """Stop the worker thread."""
@@ -255,21 +271,18 @@ class ContentOperationRunner:
         self._stop_event.set()
         self._discard_queued_items()
         if self._native is not None:
+            # Cancels native subs still in flight: they record themselves.
             self._native.close()
         self._queue.put(None)
         self._thread.join(timeout=15)
+        # Cancelled, reapers stop waiting and record their CLI subs at once.
+        self._wait_for_reapers(time.monotonic() + 15)
         with self._pending_subs_lock:
             leftovers = []
             for entries in self._pending_subs.values():
                 leftovers.extend(entries)
             self._pending_subs.clear()
-        for item in leftovers:
-            result = self._runner.wait(
-                item["handle"],
-                deadline=time.monotonic(),
-                cancel_event=self._cancel_event,
-            )
-            self.record_sub_result(item, result)
+        self._reap_subs(leftovers, cap=time.monotonic())
 
     def _cancel(self):
         """Cancel every op still running or waiting, on either path.
@@ -449,9 +462,7 @@ class ContentOperationRunner:
             # conf_dir must be absolute: the runner resolves it against its
             # own cwd, and a wrong dir would reach the wrong cefnetd.
             conf_dir=plan.conf_dir or os.path.abspath(f"h{host}"),
-            # The runner refuses a budget of 0 (a sub with wait: 0); 1 ms
-            # ends the op as soon, as the CLI path kills cefsubfile at once.
-            deadline_ms=max(1, round(plan.deadline_s * 1000)),
+            deadline_ms=round(plan.deadline_s * 1000),
             **plan.paths,
         )
 
@@ -475,8 +486,11 @@ class ContentOperationRunner:
                 on_outcome=record,
                 on_send=mark_sent,
                 exclusive=plan.exclusive,
+                slot=plan.slot,
             )
         )
+        if plan.then is not None:
+            plan.then(op_id)
 
     def _native_get(self, event, host, uri, log_path):
         """Plan a get: the CLI path's out_file, held one get at a time."""
@@ -510,17 +524,34 @@ class ContentOperationRunner:
         )
 
     def _native_sub(self, event, host, uri, log_path):
-        """Plan a sub that runs until the deadline a cefsubfile run would get.
+        """Plan a sub that listens until the CLI path would kill its cefsubfile.
 
-        Its deadline joins the URI's pending sub deadlines, which set the
-        deadline of the pub that claims them, as a CLI sub's does.
+        cefsubfile never ends on its own; a pub that claims it ends it once
+        that pub is done and the sub's wait is over, else wait_all or stop
+        does (_reap_subs). So the runner gets a deadline no run reaches, and
+        the sub waits in _pending_subs like a CLI one, with the deadline its
+        wait gives it, until something ends it with the runner's end line.
+
+        It is sent at once and takes no slot of its host's in-flight cap: a
+        cefsubfile starts at once too, and a sub held back would miss what
+        is published meanwhile, while a sub that lives until its pub or
+        wait_all would hold back every get behind it. cefnetd keeps 64 app
+        faces, so more than ~30 subs listening on one host at once can leave
+        a native get without a face where the CLI path's one worker would not.
         """
         wait_sec = self._sub_wait(event)
         output_dir = self._sub_output_dir(host, uri)
-        with self._pending_subs_lock:
-            self._native_sub_deadlines.setdefault(uri, []).append(
-                time.monotonic() + wait_sec
-            )
+        # Taken just before the request is sent (subs never queue), as the
+        # CLI path stamps cefsubfile's start.
+        deadline = time.monotonic() + wait_sec
+
+        def park(op_id):
+            # After the submit, so an end never precedes the request; the
+            # CLI path likewise parks cefsubfile only once it has started.
+            with self._pending_subs_lock:
+                self._pending_subs.setdefault(uri, []).append(
+                    {"op": event, "op_id": op_id, "deadline": deadline}
+                )
 
         def record(outcome, down_hosts):
             item = {
@@ -533,28 +564,31 @@ class ContentOperationRunner:
 
         return _NativePlan(
             paths={"out_dir": str(output_dir.resolve())},
-            deadline_s=wait_sec,
+            deadline_s=NATIVE_SUB_DEADLINE_MS / 1000,
             record=record,
+            slot=False,
+            then=park,
         )
 
     def _native_pub(self, event, host, uri, log_path):
         """Plan a pub with the deadline a cefpubfile run would get now.
 
-        CLI subs waiting on the URI stay pending: the CLI path waits for
-        and records them (a later CLI pub or wait_all). Only their deadlines
-        bound this pub. Native subs record themselves.
+        It claims every sub pending on the URI, on either path, as a CLI pub
+        does, and ends them once it is recorded (_reap_in_background).
         """
         pub_opts = event.get("pub_opts", {}) or {}
         with self._pending_subs_lock:
-            sub_deadlines = [e["deadline"] for e in self._pending_subs.get(uri, [])]
-            sub_deadlines += self._native_sub_deadlines.pop(uri, [])
+            sub_entries = self._pending_subs.pop(uri, [])
 
         def record(outcome, _sent_down_hosts):
             self._record_pub(host, uri, log_path, cli_result("pubsub_pub", outcome))
+            self._reap_in_background(sub_entries)
 
         return _NativePlan(
             paths={"file": os.path.abspath(event.get("file", PUB_DEFAULT_FILE))},
-            deadline_s=self._pub_deadline(sub_deadlines, pub_opts),
+            deadline_s=self._pub_deadline(
+                [e["deadline"] for e in sub_entries], pub_opts
+            ),
             record=record,
         )
 
@@ -618,8 +652,10 @@ class ContentOperationRunner:
     # ------------------------------------------------------------------
 
     def _sub_wait(self, event):
-        """Seconds a sub listens: sub_opts.wait, else the URI's pub lifetime
-        plus 5 s, else 30 s. Both paths stop the sub after this long."""
+        """Seconds a sub listens at least: sub_opts.wait, else the URI's pub
+        lifetime plus 5 s, else 30 s. Both paths end the sub only once this
+        has passed and the pub that claimed it is done (wait_all or stop
+        when none did), so it can listen far longer (_reap_subs)."""
         sub_opts = event.get("sub_opts", {}) or {}
         if sub_opts.get("wait") is not None:
             return float(sub_opts["wait"])
@@ -698,9 +734,8 @@ class ContentOperationRunner:
         # Compute publisher deadline based on pending subscriber waits.
         with self._pending_subs_lock:
             sub_entries = list(self._pending_subs.pop(uri, []))
-            native_deadlines = self._native_sub_deadlines.pop(uri, [])
         pub_deadline = self._pub_deadline(
-            [e["deadline"] for e in sub_entries] + native_deadlines, pub_opts
+            [e["deadline"] for e in sub_entries], pub_opts
         )
 
         info(
@@ -741,12 +776,27 @@ class ContentOperationRunner:
 
         # Record pub completion before waiting on subscribers
         self._record_pub(host, uri, log_path, pub_result)
+        self._reap_subs(sub_entries)
 
-        for item in sub_entries:
+    def _reap_subs(self, entries, cap=None):
+        """End each pending sub in turn, as the CLI path kills cefsubfile.
+
+        Each ends at its own deadline (``cap`` if earlier), or at once if
+        that has passed, including while an earlier entry was waited for. A
+        CLI sub is waited for and recorded here; a native sub gets the
+        runner's end line, and its result records it. Once cancelled, CLI
+        subs return cancelled at once and native ones are left to the
+        client's cancel, which records them.
+        """
+        for item in entries:
+            deadline = item["deadline"] if cap is None else min(item["deadline"], cap)
+            if "op_id" in item:
+                remaining = max(0.0, deadline - time.monotonic())
+                if not self._cancel_event.wait(remaining):
+                    self._native.end(item["op_id"])
+                continue
             result = self._runner.wait(
-                item["handle"],
-                deadline=item["deadline"],
-                cancel_event=self._cancel_event,
+                item["handle"], deadline=deadline, cancel_event=self._cancel_event
             )
             artifacts = (
                 sorted(item["output_dir"].glob("RNP0x*.out"))
@@ -755,10 +805,31 @@ class ContentOperationRunner:
             )
             non_empty = [p for p in artifacts if p.stat().st_size > 0]
             info(
-                f"[content_runner] cefsubfile h{int(item['op']['host'])} uri={uri} "
-                f"exit_code={result.returncode} artifacts={len(non_empty)}\n"
+                f"[content_runner] cefsubfile h{int(item['op']['host'])} "
+                f"uri={item['op']['uri']} exit_code={result.returncode} "
+                f"artifacts={len(non_empty)}\n"
             )
             self.record_sub_result(item, result)
+
+    def _reap_in_background(self, entries):
+        """End the subs a native pub claimed, off the client's reader thread,
+        which must not sleep through their waits."""
+        if not entries:
+            return
+        with self._reap_cond:
+            self._reapers += 1
+
+        def run():
+            try:
+                self._reap_subs(entries)
+            except Exception as exc:
+                info(f"[content_runner] error ending claimed subs: {exc!r}\n")
+            finally:
+                with self._reap_cond:
+                    self._reapers -= 1
+                    self._reap_cond.notify_all()
+
+        threading.Thread(target=run, daemon=True, name="SubReaper").start()
 
     def _pub_deadline(self, sub_deadlines, pub_opts):
         """Seconds a pub may run: until the latest waiting sub's deadline

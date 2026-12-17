@@ -19,9 +19,9 @@ from src.core.artifacts import content_log_name, safe_uri_label
 from src.core.flap_state import FlapState
 from src.core.verdict import from_log
 from src.runtime import content_ops
-from src.runtime.command_runner import FakeCommandRunner
+from src.runtime.command_runner import CommandResult, FakeCommandRunner
 from src.runtime.content_ops import ContentOperationRunner
-from src.runtime.native_runner import NativeRunnerClient
+from src.runtime.native_runner import NATIVE_SUB_DEADLINE_MS, NativeRunnerClient
 from src.runtime.results_sink import RecordingSink
 from tests.core.test_records import CCNINFO_KEYS, CONTENT_KEYS
 
@@ -105,11 +105,14 @@ def test_pub_sub_and_ccninfo_run_on_the_runner_with_cli_shaped_records(
     )
 
     assert (fake.runs, fake.starts) == ([], [])
-    assert sorted(r["op"] for r in _requests(requests_file)) == [
-        "ccninfo",
-        "pub",
-        "sub",
-    ]
+    requests = _requests(requests_file)
+    assert sorted(r["op"] for r in requests) == ["ccninfo", "end", "pub", "sub"]
+    (sub_request,) = [r for r in requests if r["op"] == "sub"]
+    assert requests[-1] == {
+        "id": f"{sub_request['id']}/end",
+        "op": "end",
+        "target": sub_request["id"],
+    }
     (sub,) = sink.of_type("sub")
     (pub,) = sink.of_type("pub")
     (ccninfo,) = sink.of_type("ccninfo")
@@ -239,7 +242,8 @@ def test_requests_carry_what_the_cli_flags_carry(tmp_path, runner_bin, requests_
         "node": "h0",
         "conf_dir": os.path.abspath("h0"),
         "uri": URI,
-        "deadline_ms": 200,
+        # Its wait (0.2 s) decides when it is ended, not deadline_ms.
+        "deadline_ms": NATIVE_SUB_DEADLINE_MS,
         "out_dir": str((tmp_path / f"event_recvdir_h0_{LABEL}").resolve()),
         "pipeline": 4,
     }
@@ -276,7 +280,9 @@ def test_requests_carry_what_the_cli_flags_carry(tmp_path, runner_bin, requests_
     }
 
 
-def test_deadlines_are_the_ones_the_cli_path_sets(tmp_path, runner_bin, requests_file):
+def test_pub_deadlines_are_the_cli_paths_and_subs_wait_for_an_end(
+    tmp_path, runner_bin, requests_file
+):
     runner, _ = _runner(tmp_path, runner_bin, lifetimes={"ccnx:/fallback": 8})
     runner.start()
     runner.submit("pubsub_sub", {"host": 0, "uri": "ccnx:/fallback"})
@@ -295,12 +301,14 @@ def test_deadlines_are_the_ones_the_cli_path_sets(tmp_path, runner_bin, requests
     deadlines = {r["id"]: r["deadline_ms"] for r in _requests(requests_file)}
     first_pub = deadlines.pop("event-4")
     assert deadlines == {
-        "event-1": 13000,  # the URI's pub lifetime + 5 s
-        "event-2": 30000,  # no wait, no lifetime
-        "event-3": 1,  # wait: 0 ends the sub at once
+        # Subs end when the CLI path would kill cefsubfile, never on their own.
+        "event-1": NATIVE_SUB_DEADLINE_MS,
+        "event-2": NATIVE_SUB_DEADLINE_MS,
+        "event-3": NATIVE_SUB_DEADLINE_MS,
         "event-5": 35000,  # the first pub claimed the sub: max(30, 3) + 5
     }
-    # The sub's 30 s, less the moments between its submit and the pub's, + 5 s.
+    # The sub's 30 s (no wait, no lifetime), less the moments between its
+    # submit and the pub's, + 5 s.
     assert 34000 < first_pub <= 35000
 
 
@@ -320,7 +328,8 @@ def test_startup_grace_holds_back_only_the_pub(tmp_path, runner_bin, requests_fi
     runner.stop()
 
     requests = _requests(requests_file)
-    assert [r["op"] for r in requests] == ["sub", "ccninfo", "pub"]
+    # The sub is ended once its pub is done and its wait is over.
+    assert [r["op"] for r in requests] == ["sub", "ccninfo", "pub", "end"]
     # The pub still sees the sub it waited for: max(0.8 - 0.5, 3) + 5 s.
     assert requests[2]["deadline_ms"] == 8000
     (sub,) = sink.of_type("sub")
@@ -454,6 +463,144 @@ def test_pub_records_match_the_cefpubfile_runs_they_stand_for(
     assert from_log("cefpubfile", "\n".join(log_lines)).success is log_judged
 
 
+def _cli_network():
+    """A FakeCommandRunner where cefpubfile reaches every cefsubfile of its
+    uri that has not been killed yet, as on a real network: cefpubfile exits 0
+    once one heard it, else it runs until it is killed at its deadline, and a
+    cefsubfile only ever ends killed."""
+    fake = FakeCommandRunner()
+    alive = []
+
+    def on_start(handle):
+        if handle.argv[0] == "cefsubfile":
+            alive.append(handle)
+        if handle.argv[0] == "cefpubfile":
+            heard = [sub for sub in alive if sub.argv[1] == handle.argv[1]]
+            for sub in heard:
+                out_dir = Path(sub.argv[sub.argv.index("-f") + 1])
+                (out_dir / RNP_FILE).write_text("payload")
+            handle.result = (
+                CommandResult(returncode=0)
+                if heard
+                else CommandResult(returncode=-15, timed_out=True)
+            )
+
+    def on_wait(handle):
+        if handle.argv[0] == "cefsubfile":
+            alive.remove(handle)
+            handle.result = CommandResult(returncode=-15, timed_out=True)
+
+    fake.on_start = on_start
+    fake.on_wait = on_wait
+    return fake
+
+
+def _run_sub_then_pub(runner, sub, pub, *, gap):
+    """Run a sub, then its pub ``gap`` seconds later, then wait_all."""
+    runner.start()
+    runner.submit("pubsub_sub", sub)
+    time.sleep(gap)
+    runner.submit("pubsub_pub", pub)
+    completed = runner.wait_all(timeout=10)
+    runner.stop()
+    return completed
+
+
+def test_a_sub_whose_wait_ends_before_its_pub_fires_still_hears_it(
+    tmp_path, runner_bin, monkeypatch
+):
+    # The CLI path kills cefsubfile only once the pub that claimed it is
+    # done, whatever its wait, so this sub still receives the publication.
+    monkeypatch.setenv("FAKE_RUNNER_SUB", "on_pub")
+    sub = {"host": 0, "uri": URI, "sub_opts": {"wait": 0.1}}
+    pub = {"host": 2, "uri": URI, "pub_opts": {"lifetime": 2}}
+    native, sink = _runner(tmp_path / "native", runner_bin)
+    assert _run_sub_then_pub(native, sub, pub, gap=0.4) is True
+    cli, cli_sink = _runner(tmp_path / "cli", fake=_cli_network())
+    assert _run_sub_then_pub(cli, sub, pub, gap=0.4) is True
+
+    records = {op: sink.of_type(op) for op in ("sub", "pub")}
+    references = {op: cli_sink.of_type(op) for op in ("sub", "pub")}
+    assert {op: [_judged(r) for r in rows] for op, rows in records.items()} == {
+        op: [_judged(r) for r in rows] for op, rows in references.items()
+    }
+    assert [
+        (r["success"], r["exit_code"]) for r in records["sub"] + records["pub"]
+    ] == [
+        (True, -15),
+        (True, 0),
+    ]
+
+
+def _ended_ms(record, since_ms):
+    """When a native sub ended, from the result line in its log, in ms after
+    ``since_ms`` (epoch ms)."""
+    result = json.loads(Path(record["log_file"]).read_text().splitlines()[0])
+    return result["finished_at_ms"] - since_ms
+
+
+def test_subs_listen_until_their_wait_is_over_claimed_or_not(
+    tmp_path, runner_bin, monkeypatch
+):
+    monkeypatch.setenv("FAKE_RUNNER_SUB", "on_pub")
+    runner, sink = _runner(tmp_path, runner_bin)
+    runner.start()
+    submitted_ms = time.time() * 1000
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.6}})
+    runner.submit(
+        "pubsub_sub", {"host": 1, "uri": "ccnx:/nobody", "sub_opts": {"wait": 0.4}}
+    )
+    time.sleep(0.1)
+    # Done long before the claimed sub's wait is over.
+    runner.submit("pubsub_pub", {"host": 2, "uri": URI})
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+
+    claimed, unclaimed = sorted(sink.of_type("sub"), key=lambda r: r["host"])
+    assert (claimed["success"], claimed["exit_code"]) == (True, -15)
+    assert (unclaimed["success"], unclaimed["exit_code"]) == (False, -15)
+    assert _ended_ms(claimed, submitted_ms) >= 600
+    assert _ended_ms(unclaimed, submitted_ms) >= 400
+
+
+def test_pubs_claim_the_pending_subs_of_their_uri_on_either_path(
+    tmp_path, runner_bin, requests_file
+):
+    fake = _cli_network()
+    runner, sink = _runner(tmp_path, runner_bin, fake=fake)
+    runner.start()
+    # A cefsubfile (CLI-only option), claimed by a native pub.
+    cli_sub = {"wait": 0.1, "td_valid_algo": "crc32c"}
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": cli_sub})
+    time.sleep(0.2)
+    runner.submit("pubsub_pub", {"host": 2, "uri": URI})
+    # A native sub, claimed by a cefpubfile (CLI-only option).
+    runner.submit(
+        "pubsub_sub", {"host": 1, "uri": "ccnx:/b", "sub_opts": {"wait": 0.1}}
+    )
+    runner.submit(
+        "pubsub_pub", {"host": 2, "uri": "ccnx:/b", "pub_opts": {"port_num": 1}}
+    )
+    assert runner.wait_all(timeout=10) is True
+    # Nothing is left pending on URI for a later pub: max(30 s, 3 s) + 5 s.
+    runner.submit("pubsub_pub", {"host": 2, "uri": URI})
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+
+    assert sorted((r["op_type"], r["host"]) for r in sink.records) == [
+        ("pub", 2),
+        ("pub", 2),
+        ("pub", 2),
+        ("sub", 0),
+        ("sub", 1),
+    ]
+    assert [h.argv[0] for h in fake.waits].count("cefsubfile") == 1
+    requests = _requests(requests_file)
+    (native_sub,) = [r for r in requests if r["op"] == "sub"]
+    assert [r["target"] for r in requests if r["op"] == "end"] == [native_sub["id"]]
+    assert [r["deadline_ms"] for r in requests if r["op"] == "pub"][1] == 35000
+
+
 @pytest.mark.parametrize("mode", ["ok", "fail"])
 def test_ccninfo_records_match_a_ccninfo_run_that_printed_the_same(
     tmp_path, runner_bin, monkeypatch, mode
@@ -505,11 +652,11 @@ def test_ccninfo_records_match_a_ccninfo_run_that_printed_the_same(
 # ---------------------------------------------------------------------------
 
 
-def test_a_sub_holds_its_hosts_slot_until_its_deadline(
+def test_a_sub_takes_no_slot_of_its_hosts_cap(
     tmp_path, runner_bin, journal, monkeypatch
 ):
-    # A sub keeps its face to cefnetd open until its deadline, so it counts
-    # against its host's in-flight cap all that time.
+    # A cefsubfile starts at once and listens until it is killed; a native
+    # sub likewise neither waits for a slot nor holds one back from others.
     monkeypatch.setattr(
         content_ops,
         "NativeRunnerClient",
@@ -525,4 +672,4 @@ def test_a_sub_holds_its_hosts_slot_until_its_deadline(
         is True
     )
     order = [" ".join(line.split()[:2]) for line in journal.read_text().splitlines()]
-    assert order == ["recv event-1", "done event-1", "recv event-2", "done event-2"]
+    assert order == ["recv event-1", "recv event-2", "done event-2", "done event-1"]

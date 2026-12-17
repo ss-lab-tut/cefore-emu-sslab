@@ -147,21 +147,30 @@ _INTEGER_FIELDS = frozenset(
     }
 )
 
-# cefnetd 0.12.0 accepts at most 64 app faces per host; about 200 concurrent
-# gets to one host measured ~95 "Connection reset" (2026-12-08). Every native
-# op holds one face, so one slot, until its result: a get or put for its
-# transfer, a pub until Trigger Data or its deadline, a sub until its
-# deadline, a ccninfo for its reply window (~5 s). 32 keeps a wide margin for
-# the faces the CLI path still opens on the same host (ops that fall back to
-# it, monitoring's cefstatus and ccninfo polls).
+# cefnetd 0.12.0 keeps at most 64 app faces (CefC_App_Conn_Num, cef_netd.h)
+# and closes every connect past them at once; about 200 concurrent gets to
+# one host measured ~95 "Connection reset" (2026-12-08). A get or put holds
+# its face for its transfer, a pub until Trigger Data or its deadline, a
+# ccninfo for its reply window (~5 s): each holds one slot until its result.
+# 32 keeps a wide margin for the faces the CLI path still opens on the same
+# host (ops that fall back to it, monitoring's cefstatus and ccninfo polls).
+# A sub takes no slot (NativeOp.slot): see _native_sub in content_ops.
 MAX_IN_FLIGHT_PER_HOST = 32
 
 # Time budget the runner enforces per get/put (deadline_ms), counted from
 # when it reads the request. The CLI path set no Python-side bound and let
 # cefgetfile give up on its own; the runner requires a positive budget, and
 # 60 s covers CeforeEmu's small put files at the slowest configured rates.
-# pub, sub and ccninfo take the deadlines their CLI runs get (content_ops).
+# pub and ccninfo take the deadlines their CLI runs get (content_ops).
 NATIVE_OP_DEADLINE_MS = 60_000
+
+# deadline_ms of every native sub. cefsubfile has no end of its own: the CLI
+# path kills it once the pub that claimed it is done and its wait is over,
+# or at wait_all or stop, however far into the experiment that is, and
+# ContentOperationRunner ends a native sub with end() at those moments. This
+# bound only ends a sub nobody ended, such as one left by a crashed CeforeEmu
+# (teardown's cefnetd kill breaks its face first). A day outlasts any run.
+NATIVE_SUB_DEADLINE_MS = 24 * 3600 * 1000
 
 # Extra time after an op's deadline_ms before Python stops waiting for its
 # result line. The runner answers every request by its deadline, so an op
@@ -357,11 +366,12 @@ def cli_result(op_type: str, outcome: NativeOutcome) -> CommandResult:
     * cancelled: -SIGTERM with ``cancelled``, as a CLI op killed by
       cancel_event; no result at all: returncode None.
     * sub: cefsubfile never exits on its own once connected; CeforeEmu
-      SIGTERMs it at its deadline. The runner's sub likewise runs until its
-      deadline (or until its face breaks, where cefsubfile would loop on
-      until killed), so its result reads as -SIGTERM with ``timed_out``, and
+      SIGTERMs it once the pub that claimed it is done and its wait is over.
+      The runner's sub runs until ContentOperationRunner ends it at that
+      moment (or until its face breaks, where cefsubfile would loop on until
+      killed), so its result reads as -SIGTERM with ``timed_out``, and
       detect_sub_success judges it from the session files, not from ``ok``:
-      a partial file the deadline cut off counts there, as it does for
+      a partial file the end cut off counts there, as it does for
       cefsubfile. A sub whose face never opened (``started_at_ms`` null: no
       cefnetd, a bad out_dir) reads as 1, cefsubfile's exit on those.
     * ccninfo: 0. ccninfo exits 0 on a timeout, a bad cefnetd.conf or a
