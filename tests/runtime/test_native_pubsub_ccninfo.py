@@ -464,19 +464,23 @@ def test_pub_records_match_the_cefpubfile_runs_they_stand_for(
     assert from_log("cefpubfile", "\n".join(log_lines)).success is log_judged
 
 
-def _cli_network():
+class _CliNetwork(FakeCommandRunner):
     """A FakeCommandRunner where cefpubfile reaches every cefsubfile of its
     uri that has not been killed yet, as on a real network: cefpubfile exits 0
     once one heard it, else it runs until it is killed at its deadline, and a
-    cefsubfile only ever ends killed."""
-    fake = FakeCommandRunner()
-    alive = []
+    cefsubfile only ever ends killed, so waiting for one lasts until its
+    deadline or a cancel, as MininetCommandRunner.wait's kill does."""
 
-    def on_start(handle):
+    def __init__(self):
+        super().__init__()
+        self.alive = []
+        self.on_start = self._on_start
+
+    def _on_start(self, handle):
         if handle.argv[0] == "cefsubfile":
-            alive.append(handle)
+            self.alive.append(handle)
         if handle.argv[0] == "cefpubfile":
-            heard = [sub for sub in alive if sub.argv[1] == handle.argv[1]]
+            heard = [sub for sub in self.alive if sub.argv[1] == handle.argv[1]]
             for sub in heard:
                 out_dir = Path(sub.argv[sub.argv.index("-f") + 1])
                 (out_dir / RNP_FILE).write_text("payload")
@@ -486,14 +490,17 @@ def _cli_network():
                 else CommandResult(returncode=-15, timed_out=True)
             )
 
-    def on_wait(handle):
+    def wait(self, handle, *, deadline=None, cancel_event=None):
         if handle.argv[0] == "cefsubfile":
-            alive.remove(handle)
-            handle.result = CommandResult(returncode=-15, timed_out=True)
-
-    fake.on_start = on_start
-    fake.on_wait = on_wait
-    return fake
+            left = 0.0 if deadline is None else max(0.0, deadline - time.monotonic())
+            if cancel_event is None:
+                time.sleep(left)
+            cancelled = cancel_event is not None and cancel_event.wait(left)
+            self.alive.remove(handle)
+            handle.result = CommandResult(
+                returncode=-15, timed_out=not cancelled, cancelled=cancelled
+            )
+        return super().wait(handle, deadline=deadline, cancel_event=cancel_event)
 
 
 def _run_sub_then_pub(runner, sub, pub, *, gap):
@@ -517,7 +524,7 @@ def test_a_sub_whose_wait_ends_before_its_pub_fires_still_hears_it(
     pub = {"host": 2, "uri": URI, "pub_opts": {"lifetime": 2}}
     native, sink = _runner(tmp_path / "native", runner_bin)
     assert _run_sub_then_pub(native, sub, pub, gap=0.4) is True
-    cli, cli_sink = _runner(tmp_path / "cli", fake=_cli_network())
+    cli, cli_sink = _runner(tmp_path / "cli", fake=_CliNetwork())
     assert _run_sub_then_pub(cli, sub, pub, gap=0.4) is True
 
     records = {op: sink.of_type(op) for op in ("sub", "pub")}
@@ -567,7 +574,7 @@ def test_subs_listen_until_their_wait_is_over_claimed_or_not(
 def test_pubs_claim_the_pending_subs_of_their_uri_on_either_path(
     tmp_path, runner_bin, requests_file
 ):
-    fake = _cli_network()
+    fake = _CliNetwork()
     runner, sink = _runner(tmp_path, runner_bin, fake=fake)
     runner.start()
     # A cefsubfile (CLI-only option), claimed by a native pub.
@@ -636,6 +643,45 @@ def test_a_pub_planned_while_a_sub_is_being_sent_still_claims_it(
     (pub,) = [r for r in requests if r["op"] == "pub"]
     assert pub["deadline_ms"] == 8000
     assert [r["op"] for r in requests] == ["sub", "pub", "end"]
+
+
+def _sub_pub_resub(runner):
+    """A sub, its pub, then a second sub of the same host and URI after the
+    pub delivered but while the first sub still listens, then wait_all."""
+    runner.start()
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 1.0}})
+    time.sleep(0.1)
+    runner.submit("pubsub_pub", {"host": 2, "uri": URI})
+    time.sleep(0.4)
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.1}})
+    completed = runner.wait_all(timeout=10)
+    runner.stop()
+    return completed
+
+
+@pytest.mark.xfail(
+    strict=True, reason="the second sub empties the first's out_dir and is refused"
+)
+def test_a_second_sub_of_one_out_dir_starts_once_the_first_is_recorded(
+    tmp_path, runner_bin, monkeypatch
+):
+    # Both subs write one directory. On the CLI worker the pub that claimed
+    # the first holds the worker until it has ended and recorded that sub,
+    # so the second cefsubfile starts only then, on an emptied directory.
+    monkeypatch.setenv("FAKE_RUNNER_SUB", "on_pub")
+    native, sink = _runner(tmp_path / "native", runner_bin)
+    assert _sub_pub_resub(native) is True
+    cli, cli_sink = _runner(tmp_path / "cli", fake=_CliNetwork())
+    assert _sub_pub_resub(cli) is True
+
+    records = sink.of_type("sub")
+    assert [_judged(r) for r in records] == [
+        _judged(r) for r in cli_sink.of_type("sub")
+    ]
+    assert [(r["success"], r["exit_code"]) for r in records] == [
+        (True, -15),
+        (False, -15),
+    ]
 
 
 @pytest.mark.parametrize("mode", ["ok", "fail"])

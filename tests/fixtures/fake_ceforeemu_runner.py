@@ -40,6 +40,10 @@ Like the real runner, an end line ({"id", "op": "end", "target"}) ends the
 sub in flight with that id and is answered at once, ok false when no sub with
 that id is in flight. It is not journaled.
 
+Like the real runner (ferrocef runner/src/reactor.rs, prepare), a sub whose
+out_dir another sub in flight still writes fails at once with "open out_dir:
+in use by a sub in flight", its face never opened (started_at_ms null).
+
 Like the real runner, stdin EOF waits for in-flight ops, then exits 0.
 """
 
@@ -200,6 +204,37 @@ def _end(request):
         )
 
 
+def _out_dir_in_use(sub_request):
+    """True when a sub in flight writes the out_dir this sub asks for."""
+    out_dir = os.path.realpath(sub_request["out_dir"])
+    return any(
+        os.path.realpath(sub["request"]["out_dir"]) == out_dir for sub in _subs.values()
+    )
+
+
+def _refuse(request, received_at_ms, error):
+    """Answer an op that fails before its face opens."""
+    with _lock:
+        _journal("done", request)
+        _emit(
+            json.dumps(
+                {
+                    "id": request["id"],
+                    "op": request["op"],
+                    "node": request["node"],
+                    "uri": request["uri"],
+                    "ok": False,
+                    "received_at_ms": received_at_ms,
+                    "started_at_ms": None,
+                    "finished_at_ms": time.time() * 1000.0,
+                    "chunks": 0,
+                    "bytes": 0,
+                    "error": error,
+                }
+            )
+        )
+
+
 def _finish(request, received_at_ms):
     time.sleep(DELAY_S)
     wire_error = _wire_error(request)
@@ -250,11 +285,20 @@ def main():
         count += 1
         if request["op"] == "sub":
             with _lock:
-                _subs[request["id"]] = {
-                    "request": request,
-                    "end": threading.Event(),
-                    "delivered": False,
-                }
+                in_use = _out_dir_in_use(request)
+                if not in_use:
+                    _subs[request["id"]] = {
+                        "request": request,
+                        "end": threading.Event(),
+                        "delivered": False,
+                    }
+            if in_use:
+                with _lock:
+                    _journal("recv", request)
+                _refuse(
+                    request, received_at_ms, "open out_dir: in use by a sub in flight"
+                )
+                continue
         # Before the "recv" journal line, so a test that sees "recv" knows the
         # earlier file is already gone.
         if request["op"] == "get":
