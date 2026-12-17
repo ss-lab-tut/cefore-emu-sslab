@@ -10,7 +10,6 @@ import json
 import os
 import resource
 import signal
-import sys
 import time
 from argparse import Namespace
 from collections import defaultdict
@@ -33,27 +32,7 @@ from src.runtime.native_runner import (
 from src.runtime.results_sink import RecordingSink
 from tests.core.test_records import CONTENT_KEYS
 
-FAKE_RUNNER = (
-    Path(__file__).resolve().parent.parent / "fixtures" / "fake_ceforeemu_runner.py"
-)
-
 URI = "ccnx:/native/obj"
-
-
-@pytest.fixture
-def runner_bin(tmp_path):
-    """An executable that runs the fake runner under this interpreter."""
-    path = tmp_path / "ceforeemu-runner"
-    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_RUNNER}" "$@"\n')
-    path.chmod(0o755)
-    return str(path)
-
-
-@pytest.fixture
-def journal(tmp_path, monkeypatch):
-    path = tmp_path / "journal.txt"
-    monkeypatch.setenv("FAKE_RUNNER_JOURNAL", str(path))
-    return path
 
 
 def _content_runner(tmp_path, runner_bin, *, fake=None, sink=None, flap_state=None):
@@ -75,10 +54,12 @@ def _journal_entries(path):
 
 
 class _Outcomes:
-    """Collects (op_id, outcome) pairs from NativeRunnerClient callbacks."""
+    """Collects (op_id, outcome) pairs from NativeRunnerClient callbacks, and
+    the ids of ops it dropped unsent."""
 
     def __init__(self):
         self.items = []
+        self.dropped = []
 
     def op(self, op_id, host, *, deadline_ms=20000, tmp_path):
         event = {"host": host, "uri": URI}
@@ -87,14 +68,15 @@ class _Outcomes:
             event,
             op_id=op_id,
             conf_dir=f"/nonexistent/h{host}",
+            deadline_ms=deadline_ms,
             out_file=str(tmp_path / f"out-{op_id}"),
         )
-        request["deadline_ms"] = deadline_ms
         return NativeOp(
             op_id=op_id,
             host=host,
             request=request,
             on_outcome=lambda outcome: self.items.append((op_id, outcome)),
+            on_drop=lambda: self.dropped.append(op_id),
         )
 
 
@@ -179,13 +161,6 @@ def test_runner_failure_maps_to_a_failed_get(tmp_path, runner_bin, monkeypatch):
     assert "Completed to get all the chunks." not in Path(get["log_file"]).read_text()
 
 
-@pytest.fixture
-def requests_file(tmp_path, monkeypatch):
-    path = tmp_path / "requests.jsonl"
-    monkeypatch.setenv("FAKE_RUNNER_REQUESTS", str(path))
-    return path
-
-
 def _requests(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
@@ -257,11 +232,11 @@ def test_integral_float_lifetimes_go_to_the_runner_as_integers(
     assert (put["success"], put["exit_code"]) == (True, 0)
 
 
-def test_fractional_lifetime_falls_back_to_the_cli_path(
+def test_fractional_lifetime_goes_to_the_runner_as_cefputfiles_atoi_reads_it(
     tmp_path, runner_bin, requests_file
 ):
-    # The runner takes whole seconds only; rounding 10.5 would change what
-    # the event asks for, so the put keeps its CLI meaning instead.
+    # The CLI path hands cefputfile "10.5", which its atoi reads as 10; the
+    # runner refuses floats, so the client sends the 10 cefputfile would use.
     fake = FakeCommandRunner()
     runner, sink = _content_runner(tmp_path, runner_bin, fake=fake)
     runner.start()
@@ -269,12 +244,11 @@ def test_fractional_lifetime_falls_back_to_the_cli_path(
     runner.submit("put", {"host": 1, "uri": URI, "cache_time": 1.5})
     assert runner.wait_all(timeout=10) is True
     runner.stop()
-    assert not requests_file.exists()
-    assert [
-        (run["argv"][0], _cli_flag(run["argv"], "-e"), _cli_flag(run["argv"], "-t"))
-        for run in fake.runs
-    ] == [("cefputfile", "10.5", "3000"), ("cefputfile", "3000", "1.5")]
-    assert len(sink.of_type("put")) == 2
+    assert fake.runs == []
+    assert sorted(
+        (r["node"], r["expiry"], r["cache_time"]) for r in _requests(requests_file)
+    ) == [("h0", 10, 3000), ("h1", 3000, 1)]
+    assert [p["success"] for p in sink.of_type("put")] == [True, True]
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +455,86 @@ def test_down_hosts_are_taken_when_the_op_is_sent(tmp_path, runner_bin, monkeypa
     assert [r["down_hosts"] for r in sink.of_type("get")] == [[], [3]]
 
 
+def _sub_op(outcomes, op_id, host, tmp_path):
+    """A sub that would listen for a minute unless an end line ends it."""
+    out_dir = tmp_path / f"sub-{op_id}"
+    out_dir.mkdir()
+    request = build_request(
+        "pubsub_sub",
+        {"host": host, "uri": URI},
+        op_id=op_id,
+        conf_dir=f"/nonexistent/h{host}",
+        deadline_ms=60_000,
+        out_dir=str(out_dir),
+    )
+    return NativeOp(
+        op_id=op_id,
+        host=host,
+        request=request,
+        on_outcome=lambda outcome: outcomes.items.append((op_id, outcome)),
+        slot=False,
+    )
+
+
+def test_an_end_line_ends_a_sub_and_is_answered_apart_from_results(
+    tmp_path, runner_bin, requests_file, monkeypatch
+):
+    # A listening sub must not hold wait() up when the caller says it ends
+    # it later; end() then ends it well before its deadline, its answer is
+    # not mistaken for a result, and an end for an op no longer in flight
+    # sends nothing.
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    logged = []
+    monkeypatch.setattr(native_runner, "info", logged.append)
+    client.submit(_sub_op(outcomes, "s1", 1, tmp_path))
+    assert client.wait(time.monotonic() + 5, besides=frozenset({"s1"})) is True
+    assert client.wait(time.monotonic() + 0.3) is False
+
+    started = time.monotonic()
+    client.end("s1")
+    assert client.wait(time.monotonic() + 10) is True
+    assert time.monotonic() - started < 10
+    client.end("s1")
+    client.close()
+
+    [(op_id, outcome)] = outcomes.items
+    assert (op_id, outcome.ok, outcome.result["error"]) == ("s1", True, None)
+    assert [r for r in _requests(requests_file) if r["op"] == "end"] == [
+        {"id": "s1/end", "op": "end", "target": "s1"}
+    ]
+    assert logged == []
+
+
+def test_an_older_runner_refusing_end_lines_is_reported_once(
+    tmp_path, runner_bin, monkeypatch
+):
+    # A runner built before the end op rejects its name, so no sub ends
+    # before its deadline_ms; that is worth one loud line, not one per sub.
+    monkeypatch.setenv("FAKE_RUNNER_END", "unknown")
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    logged = []
+    monkeypatch.setattr(native_runner, "info", logged.append)
+    for op_id in ("s1", "s2"):
+        client.submit(_sub_op(outcomes, op_id, 1, tmp_path))
+        client.end(op_id)
+    # Answered after both end lines, so both answers are read once it is.
+    client.submit(outcomes.op("g1", 2, tmp_path=tmp_path))
+    assert client.wait(time.monotonic() + 5, besides=frozenset({"s1", "s2"})) is True
+    reported = list(logged)
+    client.cancel()
+
+    assert reported == [
+        f"[WARN] native_runner: {runner_bin} predates the end op (bad request: "
+        "unknown variant `end`, expected one of `get`, `put`, `pub`, `sub`, "
+        "`ccninfo`); native subs run until their deadline_ms. Rebuild "
+        "ceforeemu-runner from current ferrocef.\n"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # deadline, cancel, crash, lost lines
 # ---------------------------------------------------------------------------
@@ -526,10 +580,12 @@ def test_cancel_drops_ops_still_queued_behind_the_cap(
         client.submit(outcomes.op(f"op{i}", 0, tmp_path=tmp_path))
     assert client.wait(time.monotonic() + 0.3) is False
     client.cancel()
+    client.submit(outcomes.op("late", 0, tmp_path=tmp_path))
     assert client.wait(time.monotonic() + 1) is True
     assert [(op_id, o.exit_code) for op_id, o in outcomes.items] == [
         ("op0", -signal.SIGTERM)
     ]
+    assert outcomes.dropped == ["op1", "op2", "late"]
 
 
 def test_runner_crash_fails_pending_ops_without_hanging(

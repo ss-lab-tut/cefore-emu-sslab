@@ -40,6 +40,14 @@ For the home-skill copy:
   --ceforeemu-net /path/to/ferrocef/target/release/ceforeemu-net
 ```
 
+6. To run the disaster cases' content events (get, put, pub/sub, ccninfo) on the native runner instead of the CLI tools, pass `--native-content-runner PATH` (a `ceforeemu-runner` binary). The validation stays the same, because the runner must not change what a run records. It combines with `--ceforeemu-net`:
+
+```bash
+./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --skip-pytest \
+  --ceforeemu-net /path/to/ferrocef/target/release/ceforeemu-net \
+  --native-content-runner /path/to/ferrocef/target/release/ceforeemu-runner
+```
+
 ## What The Script Verifies
 
 - `tests/` — the full unit suite (the integration placeholder and the
