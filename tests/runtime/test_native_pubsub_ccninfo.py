@@ -872,4 +872,6 @@ def test_a_sub_submitted_after_the_runner_died_is_recorded_without_deadlock(
     assert done.wait(5), "submit of a sub to a dead runner deadlocked"
     assert runner.wait_all(timeout=5) is True
     runner.stop()
-    assert [(r["success"], r["exit_code"]) for r in sink.of_type("sub")] == [(False, None)]
+    assert [(r["success"], r["exit_code"]) for r in sink.of_type("sub")] == [
+        (False, None)
+    ]
