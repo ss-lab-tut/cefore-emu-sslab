@@ -54,10 +54,12 @@ def _journal_entries(path):
 
 
 class _Outcomes:
-    """Collects (op_id, outcome) pairs from NativeRunnerClient callbacks."""
+    """Collects (op_id, outcome) pairs from NativeRunnerClient callbacks, and
+    the ids of ops it dropped unsent."""
 
     def __init__(self):
         self.items = []
+        self.dropped = []
 
     def op(self, op_id, host, *, deadline_ms=20000, tmp_path):
         event = {"host": host, "uri": URI}
@@ -74,6 +76,7 @@ class _Outcomes:
             host=host,
             request=request,
             on_outcome=lambda outcome: self.items.append((op_id, outcome)),
+            on_drop=lambda: self.dropped.append(op_id),
         )
 
 
@@ -549,10 +552,12 @@ def test_cancel_drops_ops_still_queued_behind_the_cap(
         client.submit(outcomes.op(f"op{i}", 0, tmp_path=tmp_path))
     assert client.wait(time.monotonic() + 0.3) is False
     client.cancel()
+    client.submit(outcomes.op("late", 0, tmp_path=tmp_path))
     assert client.wait(time.monotonic() + 1) is True
     assert [(op_id, o.exit_code) for op_id, o in outcomes.items] == [
         ("op0", -signal.SIGTERM)
     ]
+    assert outcomes.dropped == ["op1", "op2", "late"]
 
 
 def test_runner_crash_fails_pending_ops_without_hanging(

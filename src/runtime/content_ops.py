@@ -93,6 +93,8 @@ class _NativePlan:
     slot: bool = True
     # Sends the op in place of a plain submit (a sub: see _native_sub).
     send: Callable[[NativeOp], None] | None = None
+    # See NativeOp.on_drop.
+    on_drop: Callable[[], None] | None = None
 
 
 class ContentOperationRunner:
@@ -521,6 +523,7 @@ class ContentOperationRunner:
             on_send=mark_sent,
             exclusive=plan.exclusive,
             slot=plan.slot,
+            on_drop=plan.on_drop,
         )
         (plan.send or self._native.submit)(op)
 
@@ -657,7 +660,9 @@ class ContentOperationRunner:
         """Plan a pub with the deadline a cefpubfile run would get now.
 
         It claims every sub pending on the URI, on either path, as a CLI pub
-        does, and ends them once it is recorded (_reap_in_background).
+        does, and ends them once it is recorded (_reap_in_background). A
+        cancel that drops it unsent hands them back: a CLI pub that never ran
+        claimed nothing, so its subs end with the leftovers at stop.
         """
         pub_opts = event.get("pub_opts", {}) or {}
         with self._pending_subs_lock:
@@ -667,12 +672,17 @@ class ContentOperationRunner:
             self._record_pub(host, uri, log_path, cli_result("pubsub_pub", outcome))
             self._reap_in_background(sub_entries)
 
+        def unclaim():
+            with self._pending_subs_lock:
+                self._pending_subs[uri] = sub_entries + self._pending_subs.get(uri, [])
+
         return _NativePlan(
             paths={"file": os.path.abspath(event.get("file", PUB_DEFAULT_FILE))},
             deadline_s=self._pub_deadline(
                 [e["deadline"] for e in sub_entries], pub_opts
             ),
             record=record,
+            on_drop=unclaim,
         )
 
     def _native_ccninfo(self, event, host, uri, log_path):

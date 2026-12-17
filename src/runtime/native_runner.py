@@ -233,6 +233,11 @@ class NativeOp:
     # host's in-flight cap. Such an op must have no exclusive key, since
     # nothing would hold it back for one.
     slot: bool = True
+    # Called instead of on_outcome when a cancel drops the op before it was
+    # sent: it never started, like a CLI op still queued when the worker is
+    # cancelled. Runs without the client's lock and must not call back into
+    # the client.
+    on_drop: Callable[[], None] | None = None
 
     @property
     def deadline_s(self) -> float:
@@ -482,8 +487,9 @@ class NativeRunnerClient:
     order, as earlier ops on that host finish. An op whose ``exclusive`` key
     is in flight waits for it (see NativeOp.exclusive). An op holds its slot and
     key until its ``on_outcome`` has returned. Each op ends in exactly one
-    ``on_outcome`` call, except ops still queued in Python when cancel() runs:
-    those are dropped unrecorded, as the CLI worker drops ops it never started.
+    ``on_outcome`` call, except ops still queued in Python when cancel() runs
+    or submitted after it: those are dropped unrecorded, as the CLI worker
+    drops ops it never started, and get their ``on_drop`` call instead.
 
     Threads: callers submit/wait/cancel; a writer thread owns stdin so a full
     pipe never blocks a caller holding the lock; a reader thread owns stdout,
@@ -536,20 +542,19 @@ class NativeRunnerClient:
     def submit(self, op: NativeOp) -> None:
         """Send the op now, or queue it until its host has a free slot."""
         with self._cond:
-            if self._state is _State.CANCELLED:
-                info(f"[native_runner] {op.op_id} dropped: runner was cancelled\n")
-                return
-            if self._state is not _State.RUNNING:
-                dead = True
-            else:
-                dead = False
+            state = self._state
+            if state is _State.RUNNING:
                 self._ledger.outstanding += 1
                 if op.slot:
                     self._ledger.queued.setdefault(op.host, deque()).append(op)
                     self._pump_locked(op.host)
                 else:
                     self._send_locked(op)
-        if dead:
+                return
+        if state is _State.CANCELLED:
+            info(f"[native_runner] {op.op_id} dropped: runner was cancelled\n")
+            self._drop(op)
+        else:
             # The runner already exited on its own: record the failure now
             # instead of queuing an op nothing will ever answer.
             info(f"[native_runner] {op.op_id} failed: runner is not running\n")
@@ -596,15 +601,27 @@ class NativeRunnerClient:
             if self._state is not _State.RUNNING:
                 return
             self._state = _State.CANCELLED
-            dropped = sum(len(q) for q in self._ledger.queued.values())
+            dropped = [op for q in self._ledger.queued.values() for op in q]
             self._ledger.queued.clear()
-            self._ledger.outstanding -= dropped
+            self._ledger.outstanding -= len(dropped)
             self._cond.notify_all()
         if dropped:
-            info(f"[native_runner] cancel: dropped {dropped} queued ops\n")
+            info(f"[native_runner] cancel: dropped {len(dropped)} queued ops\n")
+        for op in dropped:
+            self._drop(op)
         assert self._proc is not None
         self._proc.terminate()
         self._join_threads()
+
+    @staticmethod
+    def _drop(op: NativeOp) -> None:
+        """Tell the op's owner it was dropped unsent (lock not held)."""
+        if op.on_drop is None:
+            return
+        try:
+            op.on_drop()
+        except Exception as exc:
+            info(f"[native_runner] on_drop for {op.op_id} failed: {exc!r}\n")
 
     def close(self) -> None:
         """End the runner: EOF when idle, so it exits 0; cancel() otherwise.

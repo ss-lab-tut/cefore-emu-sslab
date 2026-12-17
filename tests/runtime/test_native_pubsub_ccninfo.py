@@ -706,7 +706,6 @@ def _sub_then_stuck_pub(runner):
     return completed
 
 
-@pytest.mark.xfail(strict=True, reason="a dropped native pub keeps the subs it claimed")
 def test_a_pub_dropped_unsent_leaves_its_subs_to_be_ended_and_recorded(
     tmp_path, runner_bin, monkeypatch
 ):
