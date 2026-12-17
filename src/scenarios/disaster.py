@@ -242,7 +242,12 @@ class DisasterScenario(ConfigDrivenMeshScenario):
             startup_grace=startup_grace,
             pub_lifetime_by_uri=pub_lifetime_by_uri,
             phase=phase,
+            native_runner=self._native_content_runner(),
         )
+
+    def _native_content_runner(self):
+        """ceforeemu-runner path from config/CLI, or None for the CLI path."""
+        return getattr(self.args, "native_content_runner", None) or None
 
     def _start_failure_manager(self, net, use_cli):
         """Start host flapping via failure_scenarios or legacy --down-* args."""
@@ -374,6 +379,7 @@ class DisasterScenario(ConfigDrivenMeshScenario):
                 start_time=origin,
                 wait_timeout=None,
                 host_app_fleet=self.host_app_fleet,
+                native_content_runner=self._native_content_runner(),
             ),
         )
         self.content_runner = result.content_runner
@@ -406,6 +412,7 @@ class DisasterScenario(ConfigDrivenMeshScenario):
                     deadline_policy="raise",
                     scheduler_label="seed event scheduling",
                     runner_label="seed content operations",
+                    native_content_runner=self._native_content_runner(),
                 ),
             )
 
@@ -442,6 +449,7 @@ class DisasterScenario(ConfigDrivenMeshScenario):
                 start_time=origin,
                 wait_timeout=None,
                 host_app_fleet=self.host_app_fleet,
+                native_content_runner=self._native_content_runner(),
             ),
         )
         self.content_runner = result.content_runner

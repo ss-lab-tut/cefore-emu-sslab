@@ -1,11 +1,16 @@
 """Behavior tests for FIB route application (net_config)."""
 
+import threading
+from unittest.mock import patch
+
 import pytest
 
 from src.core.addressing import AddressingScheme
 from src.core.fib import Route
+import src.runtime.net_config as net_config_mod
 from src.runtime.command_runner import CommandResult, FakeCommandRunner
 from src.runtime.net_config import (
+    RouteApplyFailure,
     apply_fib,
     apply_fib_routes,
     apply_ip_addr,
@@ -102,7 +107,8 @@ class TestApplyFibRoutes:
         fake = FakeCommandRunner()
         failures = apply_fib_routes(None, _routes(), runner=fake)
         assert failures == []
-        assert [run["node"] for run in fake.runs] == ["h0", "h1"]
+        # Hosts run side by side, so only the set of hosts is fixed here.
+        assert sorted(run["node"] for run in fake.runs) == ["h0", "h1"]
         assert fake.runs[0]["argv"][:3] == ["cefroute", "add", "ccnx:/test/a"]
 
     def test_source_filter_applies_only_that_hosts_routes(self):
@@ -132,6 +138,103 @@ class TestApplyFibRoutes:
         failures = apply_fib_routes(None, _routes()[:1], runner=fake)
         assert len(failures) == 1
         assert failures[0].returncode is None
+
+
+class TestApplyFibRoutesConcurrency:
+    """Hosts are programmed side by side; each host keeps its route order,
+    and what the caller sees (failures, log lines) keeps ``routes`` order."""
+
+    @staticmethod
+    def _interleaved_routes():
+        return [
+            Route(source=0, prefix="ccnx:/a", next_hop=1, next_hop_ip="192.168.1.2"),
+            Route(source=1, prefix="ccnx:/a", next_hop=0, next_hop_ip="192.168.1.1"),
+            Route(source=0, prefix="ccnx:/b", next_hop=1, next_hop_ip="192.168.1.2"),
+            Route(source=0, prefix="ccnx:/c", next_hop=1, next_hop_ip="192.168.1.2"),
+        ]
+
+    def test_hosts_overlap_and_each_host_keeps_its_route_order(self):
+        h1_started = threading.Event()
+        fake = FakeCommandRunner()
+
+        def run(node, argv):
+            if node == "h1":
+                h1_started.set()
+            elif argv[2] == "ccnx:/a":
+                # h0's first add waits for h1's: a host-by-host run would
+                # never start h1 here and fail the wait.
+                assert h1_started.wait(timeout=5)
+            return None
+
+        fake.on_run = run
+        failures = apply_fib_routes(None, self._interleaved_routes(), runner=fake)
+        assert failures == []
+        assert [r["argv"][2] for r in fake.runs if r["node"] == "h0"] == [
+            "ccnx:/a", "ccnx:/b", "ccnx:/c",
+        ]
+
+    def test_failures_and_log_lines_follow_route_order_not_finish_order(self, capsys):
+        h1_done = threading.Event()
+        fake = FakeCommandRunner()
+
+        def run(node, argv):
+            if node == "h1":
+                h1_done.set()
+                return CommandResult(returncode=1, stdout="h1 out\n")
+            # h0 finishes after h1, so finish order would put h1 first.
+            assert h1_done.wait(timeout=5)
+            return CommandResult(returncode=2 if argv[2] == "ccnx:/c" else 0,
+                                 stdout=f"h0 {argv[2]}\n")
+
+        fake.on_run = run
+        with patch.object(net_config_mod, "info") as mock_info:
+            failures = apply_fib_routes(None, self._interleaved_routes(), runner=fake)
+        assert failures == [
+            RouteApplyFailure(source=1, prefix="ccnx:/a", next_hop_ip="192.168.1.1", returncode=1),
+            RouteApplyFailure(source=0, prefix="ccnx:/c", next_hop_ip="192.168.1.2", returncode=2),
+        ]
+        assert capsys.readouterr().out.splitlines() == [
+            "h0 command: ['cefroute', 'add', 'ccnx:/a', 'udp', '192.168.1.2', '-d', './h0']",
+            "h1 command: ['cefroute', 'add', 'ccnx:/a', 'udp', '192.168.1.1', '-d', './h1']",
+            "h0 command: ['cefroute', 'add', 'ccnx:/b', 'udp', '192.168.1.2', '-d', './h0']",
+            "h0 command: ['cefroute', 'add', 'ccnx:/c', 'udp', '192.168.1.2', '-d', './h0']",
+        ]
+        assert [c.args[0] for c in mock_info.call_args_list] == [
+            "h0 ccnx:/a\n",
+            "h1 out\n",
+            "[fib] warning: cefroute add failed on h1 prefix=ccnx:/a "
+            "next_hop=192.168.1.1 exit=1\n",
+            "h0 ccnx:/b\n",
+            "h0 ccnx:/c\n",
+            "[fib] warning: cefroute add failed on h0 prefix=ccnx:/c "
+            "next_hop=192.168.1.2 exit=2\n",
+        ]
+
+    def test_a_runner_exception_stops_its_host_logs_what_ran_and_propagates(self, capsys):
+        h1_ran = threading.Event()
+        fake = FakeCommandRunner()
+
+        def run(node, argv):
+            if node == "h1":
+                h1_ran.set()
+            elif argv[2] == "ccnx:/b":
+                # Raise only once h1's add ran, so the log below has a
+                # finished route from another host to keep.
+                assert h1_ran.wait(timeout=5)
+                raise OSError("spawn failed")
+            return None
+
+        fake.on_run = run
+        with pytest.raises(OSError, match="spawn failed"):
+            apply_fib_routes(None, self._interleaved_routes(), runner=fake)
+        # h0 stops at the failing add, as a loop would; ccnx:/c never runs.
+        assert [r["argv"][2] for r in fake.runs if r["node"] == "h0"] == [
+            "ccnx:/a", "ccnx:/b",
+        ]
+        assert capsys.readouterr().out.splitlines() == [
+            "h0 command: ['cefroute', 'add', 'ccnx:/a', 'udp', '192.168.1.2', '-d', './h0']",
+            "h1 command: ['cefroute', 'add', 'ccnx:/a', 'udp', '192.168.1.1', '-d', './h1']",
+        ]
 
 
 class TestApplyFib:

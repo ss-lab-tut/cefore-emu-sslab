@@ -5,14 +5,73 @@ shell utilities (echo / sleep / printf) so the real adapter's wait, deadline,
 cancellation, and redirect behaviour is exercised without Mininet or sudo.
 """
 
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from src.runtime.command_runner import (
     ROOT_SENTINEL,
     FakeCommandRunner,
     MininetCommandRunner,
+    map_bounded,
+    run_interactive,
 )
+
+
+# ---------------------------------------------------------------------------
+# map_bounded
+# ---------------------------------------------------------------------------
+
+
+def test_map_bounded_keeps_item_order_and_never_exceeds_its_bound():
+    lock = threading.Lock()
+    running = 0
+    peak = 0
+
+    def work(item):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.02)
+        with lock:
+            running -= 1
+        return item * 10
+
+    assert map_bounded(work, list(range(8)), max_workers=3) == [
+        0, 10, 20, 30, 40, 50, 60, 70,
+    ]
+    assert peak == 3
+
+
+def test_map_bounded_of_nothing_is_empty():
+    assert map_bounded(lambda item: item, []) == []
+
+
+def test_map_bounded_ctrl_c_does_not_wait_for_running_items():
+    # A real SIGINT, as a terminal sends it: the main thread is blocked
+    # waiting on a result, and only a signal wakes it there.
+    release = threading.Event()
+    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+
+    def work(item):
+        release.wait(5)
+        return item
+
+    start = time.monotonic()
+    try:
+        map_bounded(work, [0, 1], max_workers=2)
+    except KeyboardInterrupt:
+        elapsed = time.monotonic() - start
+    else:
+        raise AssertionError("KeyboardInterrupt did not propagate")
+    finally:
+        release.set()
+    assert elapsed < 2
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +174,26 @@ class TestMininetCommandRunnerRoot:
         assert result.cancelled is False
         assert result.returncode != 0
 
+    def test_captured_run_honours_cancel_and_keeps_output(self):
+        runner = MininetCommandRunner(net=None)
+        cancel = threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        start = time.monotonic()
+        result = runner.run(
+            ROOT_SENTINEL, ["sh", "-c", "echo early; exec sleep 10"],
+            cancel_event=cancel,
+        )
+        assert time.monotonic() - start < 3
+        assert result.cancelled is True
+        assert result.stdout == "early\n"
+
+    def test_captured_run_with_cancel_event_returns_stdout(self):
+        runner = MininetCommandRunner(net=None)
+        result = runner.run(ROOT_SENTINEL, ["echo", "hi"], cancel_event=threading.Event())
+        assert result.returncode == 0
+        assert result.stdout == "hi\n"
+        assert result.cancelled is False
+
     def test_start_wait_cancel_sets_cancelled(self, tmp_path):
         log = tmp_path / "cancel.log"
         runner = MininetCommandRunner(net=None)
@@ -184,3 +263,60 @@ class TestMininetCommandRunnerSeparateStderr:
         )
         assert time.monotonic() - start < 5
         assert result.timed_out is True
+
+
+# ---------------------------------------------------------------------------
+# run_interactive (the end-of-run shell)
+# ---------------------------------------------------------------------------
+
+_REPO = Path(__file__).resolve().parents[2]
+
+# A shell that, like ceforeemu-shell, handles Ctrl-C and keeps running.
+_SHELL_SURVIVING_CTRL_C = (
+    "trap 'echo shell-got-int; got=1' INT; echo ready; "
+    "while [ -z \"$got\" ]; do sleep 0.05; done; echo shell-done"
+)
+
+_DRIVER = f"""
+import signal, sys
+sys.path.insert(0, {str(_REPO)!r})
+from src.runtime.command_runner import run_interactive
+before = signal.getsignal(signal.SIGINT)
+rc = run_interactive(["sh", "-c", {_SHELL_SURVIVING_CTRL_C!r}])
+print("returned", rc, flush=True)
+print("handler restored", signal.getsignal(signal.SIGINT) is before, flush=True)
+"""
+
+
+def test_run_interactive_leaves_ctrl_c_to_the_shell(tmp_path):
+    """2026-12-08 review fix: Ctrl-C reaches every process in the terminal's
+    foreground group, Python included. Python raised KeyboardInterrupt,
+    killed the shell and tore the experiment down while the shell still
+    owned the terminal. Now Python waits for the shell to exit on its own."""
+    driver = subprocess.Popen(
+        [sys.executable, "-c", _DRIVER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # its own group stands in for the terminal's
+    )
+    assert driver.stdout.readline() == "ready\n"
+    os.killpg(driver.pid, signal.SIGINT)
+    out, err = driver.communicate(timeout=10)
+    assert (driver.returncode, err) == (0, "")
+    assert out.splitlines() == [
+        "shell-got-int",
+        "shell-done",
+        "returned 0",
+        "handler restored True",
+    ]
+
+
+def test_run_interactive_does_not_pass_an_ignored_sigint_to_the_shell(capfd):
+    """An ignored SIGINT survives exec, and a non-interactive sh cannot undo
+    it, so Ctrl-C would no longer stop the commands the shell runs."""
+    before = signal.getsignal(signal.SIGINT)
+    assert run_interactive(["sh", "-c", "grep '^SigIgn:' /proc/self/status"]) == 0
+    sig_ign_mask = int(capfd.readouterr().out.split()[1], 16)
+    assert sig_ign_mask & (1 << (signal.SIGINT - 1)) == 0
+    assert signal.getsignal(signal.SIGINT) is before

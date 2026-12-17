@@ -1,5 +1,7 @@
 """Unit tests for cefore runtime command construction."""
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,11 +13,17 @@ from src.runtime.cefore import (
     run_cefpubfile,
     run_cefputfile,
     run_cefstatus,
+    run_cefstatus_all,
     run_csmgrstatus,
     start_cefsubfile,
     status_output,
 )
-from src.runtime.command_runner import CommandResult, FakeCommandRunner
+from src.runtime.command_runner import (
+    CommandResult,
+    FakeCommandRunner,
+    MininetCommandRunner,
+    NetnsHost,
+)
 
 
 def _argv_str(argv):
@@ -419,6 +427,42 @@ class TestRunCefstatus:
         assert fake.runs[0]["argv"] == ["cefstatus", "-d", "./h1"]
 
 
+class TestRunCefstatusAll:
+    def test_logs_every_host_report_in_host_order_even_when_answers_arrive_out_of_order(self):
+        """Hosts are asked at once; the log must still read h0, h1, h2."""
+        h0_may_answer = threading.Event()
+        fake = FakeCommandRunner()
+
+        def answer(node, argv):
+            if node == "h0":
+                # h0 answers only after h2 did, so a log written in answer
+                # order would start with h2.
+                assert h0_may_answer.wait(timeout=5)
+            if node == "h2":
+                h0_may_answer.set()
+            return CommandResult(returncode=0, stdout=f"{node} fib")
+
+        fake.on_run = answer
+        with patch.object(cefore_mod, "info") as mock_info:
+            run_cefstatus_all(MagicMock(), 3, runner=fake)
+        assert [c.args[0] for c in mock_info.call_args_list] == [
+            "\nFIB status per host:\n",
+            "h0 command: ['cefstatus', '-d', './h0']\n",
+            "h0 fib",
+            "h1 command: ['cefstatus', '-d', './h1']\n",
+            "h1 fib",
+            "h2 command: ['cefstatus', '-d', './h2']\n",
+            "h2 fib",
+        ]
+
+    def test_a_timed_out_host_logs_the_timeout_sentinel(self):
+        fake = FakeCommandRunner()
+        fake.script_run(timed_out=True)
+        with patch.object(cefore_mod, "info") as mock_info:
+            run_cefstatus_all(MagicMock(), 1, runner=fake)
+        assert mock_info.call_args_list[-1].args[0] == "error: command timeout"
+
+
 def test_start_cefnetd_removes_stale_socket_and_cefnetd_log_before_start():
     fake = FakeCommandRunner()
     calls = []
@@ -465,10 +509,10 @@ class TestDaemonRunnerInjection:
     def test_start_csmgrd_runs_through_injected_runner(self):
         fake = FakeCommandRunner()
         cefore_mod.start_csmgrd(None, 1, runner=fake)
-        assert fake.runs[0]["node"] == "h1"
-        assert fake.runs[0]["argv"][0] == "csmgrdstart"
-        # The readiness poll (csmgrstatus) goes through the same runner.
-        assert fake.runs[1]["argv"][0] == "csmgrstatus"
+        # Launch only: DaemonFleet waits for every csmgrd together.
+        assert [(r["node"], r["argv"][0]) for r in fake.runs] == [
+            ("h1", "csmgrdstart")
+        ]
 
     def test_start_cefnetd_runs_through_injected_runner(self):
         fake = FakeCommandRunner()
@@ -486,11 +530,109 @@ class TestDaemonRunnerInjection:
 
     def test_wait_for_cefnetd_polls_through_injected_runner(self):
         fake = FakeCommandRunner()
+        fake.script_run(stdout="CCNx Version     : 1\n")
         assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
         assert fake.runs[0]["node"] == "h3"
-        assert fake.runs[0]["argv"][0] == "cefstatus"
+        # cefctrl itself, not the cefstatus sh wrapper: killing the wrapper
+        # at the probe's deadline left cefctrl holding the output pipe.
+        assert fake.runs[0]["argv"] == ["cefctrl", "status", "-d", "./h3"]
+
+    def test_wait_for_cefnetd_needs_the_status_report_not_just_exit_0(self):
+        # cefctrl exits 0 once connected even when cefnetd never answers; only
+        # the report proves cefnetd's event loop is serving clients.
+        fake = FakeCommandRunner()
+        fake.script_run(returncode=0, stdout="")
+        fake.script_run(returncode=0, stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
+        assert len(fake.runs) == 2
+
+    def test_wait_for_cefnetd_gives_up_at_timeout(self):
+        fake = FakeCommandRunner()
+        fake.on_run = lambda node, argv: CommandResult(returncode=1)
+        assert (
+            cefore_mod.wait_for_cefnetd(None, 3, timeout=0.1, runner=fake)
+            is False
+        )
+
+    def test_wait_for_cefnetd_lets_a_connected_probe_outlast_the_timeout(self):
+        # The timeout limits connecting; a probe cefnetd accepted waits for
+        # the answer up to the answer cap, as the old unbounded cefstatus did.
+        fake = FakeCommandRunner()
+        fake.script_run(stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, timeout=10, runner=fake) is True
+        assert fake.runs[0]["timeout"] == cefore_mod.CEFNETD_ANSWER_CAP
+
+    def test_wait_for_cefnetd_judges_the_report_not_the_exit_code(self):
+        # A report that arrives just as the probe is killed exits -15.
+        fake = FakeCommandRunner()
+        fake.script_run(returncode=-15, stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
+
+    def test_wait_for_cefnetd_backs_off_between_failed_probes(self):
+        # Every probe spawns a process; a host that stays down must not be
+        # probed at the initial rate for the whole timeout.
+        fake = FakeCommandRunner()
+        fake.on_run = lambda node, argv: CommandResult(returncode=1)
+        pauses = []
+        with patch.object(cefore_mod.time, "sleep", side_effect=pauses.append):
+            cefore_mod.wait_for_cefnetd(None, 3, timeout=0.05, runner=fake)
+        assert pauses[0] < max(pauses)
 
     def test_wait_for_csmgrd_polls_through_injected_runner(self):
         fake = FakeCommandRunner()
         assert cefore_mod.wait_for_csmgrd(None, 3, runner=fake) is True
         assert fake.runs[0]["argv"] == ["csmgrstatus"]
+
+
+class _NetnsNet:
+    """Backend stub: every host runs commands behind ``exec_prefix``."""
+
+    def __init__(self, exec_prefix):
+        self._prefix = tuple(exec_prefix)
+
+    def get(self, name):
+        return NetnsHost(name, self._prefix)
+
+
+def _probe_script(tmp_path, body):
+    """A stand-in for the status probe: a sh script that runs ``body``."""
+    script = tmp_path / "probe.sh"
+    script.write_text("#!/bin/sh\n" + body + "\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+class TestWaitForCefnetdRealProcesses:
+    """wait_for_cefnetd through the real runner, with sh stand-ins for cefctrl.
+
+    The stand-ins fork children the way /usr/local/bin/cefstatus (a dash
+    script around ``cefctrl status``) does, so the probe bound has to reach
+    the whole process group, not just the process it started.
+    """
+
+    def test_probe_with_a_hung_child_returns_at_the_answer_cap(self, tmp_path):
+        net = _NetnsNet([_probe_script(tmp_path, "sleep 30; :")])
+        runner = MininetCommandRunner(net)
+        started = time.monotonic()
+        assert (
+            cefore_mod.wait_for_cefnetd(
+                net, 3, timeout=0.2, runner=runner, answer_cap=0.5
+            )
+            is False
+        )
+        assert time.monotonic() - started < 3
+
+    def test_report_that_arrived_before_the_deadline_counts(self, tmp_path):
+        # The report is on the pipe, but the process lingers past the bound
+        # and is killed: the answer still proves cefnetd is serving.
+        body = 'echo "CCNx Version     : 1"; sleep 30; :'
+        net = _NetnsNet([_probe_script(tmp_path, body)])
+        runner = MininetCommandRunner(net)
+        started = time.monotonic()
+        assert (
+            cefore_mod.wait_for_cefnetd(
+                net, 3, timeout=0.5, runner=runner, answer_cap=0.5
+            )
+            is True
+        )
+        assert time.monotonic() - started < 3

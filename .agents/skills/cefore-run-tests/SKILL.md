@@ -33,6 +33,21 @@ For the home-skill copy:
 ./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --configs min_pubsub min_mixed
 ```
 
+5. To run the smoke cases on the ceforeemu-net backend instead of Mininet, pass the binary. Every case then gets `--ceforeemu-net PATH`, the validation stays the same, and each case ends with a best-effort `ceforeemu-net down`:
+
+```bash
+./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --skip-pytest \
+  --ceforeemu-net /path/to/ferrocef/target/release/ceforeemu-net
+```
+
+6. To run the disaster cases' content events (get, put, pub/sub, ccninfo) on the native runner instead of the CLI tools, pass `--native-content-runner PATH` (a `ceforeemu-runner` binary). The validation stays the same, because the runner must not change what a run records. It combines with `--ceforeemu-net`:
+
+```bash
+./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --skip-pytest \
+  --ceforeemu-net /path/to/ferrocef/target/release/ceforeemu-net \
+  --native-content-runner /path/to/ferrocef/target/release/ceforeemu-runner
+```
+
 ## What The Script Verifies
 
 - `tests/` — the full unit suite (the integration placeholder and the

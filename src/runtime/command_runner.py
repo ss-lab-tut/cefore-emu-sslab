@@ -12,17 +12,60 @@ CommandHandle / Node name / Root sentinel).
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import time
 from abc import ABC, abstractmethod
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import IO, Any, Callable, Optional, Sequence, Union
 
 # Reserved Node name that selects the root namespace (plain subprocess) instead
 # of a host netns.
 ROOT_SENTINEL = "root"
+
+
+@dataclass(frozen=True)
+class NetnsHost:
+    """A host that is a named network namespace, not a Mininet Node.
+
+    The ceforeemu-net backend's ``net.get(name)`` returns one of these. It
+    carries only the argv prefix that enters the host (``ceforeemu-net exec
+    hN --``), so the process itself is still spawned here, in the one module
+    allowed to spawn processes, and the seam guard test keeps holding.
+    """
+
+    name: str
+    exec_prefix: tuple[str, ...]
+
+
+def run_interactive(argv: Sequence[str]) -> int:
+    """Run an interactive root-namespace program on this terminal; return its rc.
+
+    For the end-of-run shell that replaces Mininet's CLI. Unlike
+    ``CommandRunner.run`` it inherits stdin, stdout and stderr: a shell fed
+    ``/dev/null`` would exit at once.
+
+    Ctrl-C is the shell's while it runs. The terminal sends SIGINT to its
+    whole foreground process group, this process included, and a
+    KeyboardInterrupt here would kill the shell and tear the experiment down
+    under it. Mininet's CLI catches KeyboardInterrupt itself, so its path
+    needs none of this. Must be called from the main thread, the only one
+    ``signal.signal`` accepts.
+    """
+    # 2026-12-08 review fix: Ctrl-C in ceforeemu-shell (meant to stop a
+    # command in it) ended the run 0.25 s later. A do-nothing handler rather
+    # than SIG_IGN: exec resets a handled signal to its default but keeps an
+    # ignored one, and a shell that started with SIGINT ignored could not
+    # Ctrl-C the commands it runs.
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
+    try:
+        return subprocess.call([str(a) for a in argv])
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _decode(data) -> str:
@@ -127,20 +170,83 @@ class CommandRunner(ABC):
         """Send SIGKILL to the command (best effort)."""
 
 
-def _terminate_proc(proc) -> None:
-    """Terminate a process and escalate to kill if it does not promptly exit."""
+def _signal_proc(proc, sig) -> None:
+    """Send ``sig`` to the command and everything it forked.
+
+    Host commands are session leaders on both backends (Mininet's ``mnexec
+    -d`` and NetnsHost's ``start_new_session`` both setsid, then exec in
+    place), so their process group holds exactly the command and its
+    children. Root-namespace commands share Python's group and get the
+    signal alone.
+    """
+    # 2026-12-08 review fix: /usr/local/bin/cefstatus is a dash script that
+    # runs cefctrl as a child. SIGTERM to the script orphaned cefctrl, which
+    # kept the stdout pipe open, so communicate() after a timeout blocked
+    # until cefctrl gave up (up to 600 s) and the probe bound was not real.
     try:
-        proc.terminate()
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, sig)
+        else:
+            proc.send_signal(sig)
     except ProcessLookupError:
-        return
+        pass
+
+
+def _terminate_proc(proc) -> None:
+    """Terminate a command's process group; escalate to kill if it lingers."""
+    _signal_proc(proc, signal.SIGTERM)
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+        _signal_proc(proc, signal.SIGKILL)
         proc.wait()
+
+
+def map_bounded(
+    fn: Callable[[Any], Any],
+    items: Sequence[Any],
+    max_workers: Optional[int] = None,
+) -> list:
+    """Apply ``fn`` to every item on a few threads; results keep item order.
+
+    For batches of short, independent host commands, such as one host's FIB
+    routes or one ``cefstatus`` per host. Items run in no fixed order
+    relative to each other, so a sequence that must stay ordered belongs
+    inside one item.
+
+    ``max_workers`` defaults to ``os.cpu_count()``, the bound for work whose
+    cost is CPU (fork/exec of a small Cefore client per command): more
+    threads only queue on the same cores and compete with the cefnetds the
+    commands talk to. Measured on 4 cores, programming 800 routes over 16 cefnetds
+    took 6.9 ms/route serially, 2.0 with 4 threads and 1.7 with 16, so a
+    pool past the core count buys little and adds load on a host that is
+    also running every cefnetd.
+
+    If ``fn`` raises, the first exception in item order propagates, as it
+    would from a plain loop, once the items already running finish. Unlike
+    a plain loop, other items may still start before then: the pool only
+    stops handing out work when the result loop reaches the failed item.
+
+    Ctrl-C does not wait for running items. 2026-12-08: joining them held a
+    KeyboardInterrupt until every running command returned, up to cefctrl's
+    own long timeout for a cefnetd that stopped answering, where the serial
+    loop stopped at once.
+    """
+    if not items:
+        return []
+    if max_workers is None:
+        max_workers = os.cpu_count() or 1
+    pool = ThreadPoolExecutor(max_workers=max(1, min(len(items), max_workers)))
+    try:
+        results = list(pool.map(fn, items))
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return results
 
 
 class _MininetHandle(CommandHandle):
@@ -159,11 +265,13 @@ class _MininetHandle(CommandHandle):
 
 
 class MininetCommandRunner(CommandRunner):
-    """CommandRunner backed by a real Mininet network.
+    """CommandRunner backed by a live network: Mininet or ceforeemu-net.
 
-    Commands run in the target host's netns via ``host.popen`` with an argv
-    list (no shell). The root sentinel routes to a plain subprocess so bridge /
-    external-network setup uses the same seam.
+    Commands run in the target host's netns with an argv list (no shell):
+    via ``host.popen`` for a Mininet Node, or behind ``ceforeemu-net exec``
+    for a :class:`NetnsHost`. The root sentinel routes to a plain subprocess
+    so bridge / external-network setup uses the same seam. The name predates
+    the second backend and stays until Mininet is removed.
     """
 
     def __init__(self, net):
@@ -177,7 +285,17 @@ class MininetCommandRunner(CommandRunner):
             kwargs["cwd"] = str(cwd)
         if node == ROOT_SENTINEL:
             return subprocess.Popen(argv, **kwargs)
-        return self._net.get(node).popen(argv, **kwargs)
+        host = self._net.get(node)
+        if isinstance(host, NetnsHost):
+            # start_new_session mirrors Mininet's `mnexec -d` (setsid): a
+            # Ctrl-C at the terminal must reach the scenario's own handler,
+            # not every cefnetd and cefgetfile directly. ceforeemu-net exec
+            # execs the command in place, so proc.pid is the command's pid
+            # and terminate()/kill() reach it, as they do through mnexec.
+            return subprocess.Popen(
+                [*host.exec_prefix, *argv], start_new_session=True, **kwargs
+            )
+        return host.popen(argv, **kwargs)
 
     def _spawn(self, node, argv, log_path, cwd, capture) -> _MininetHandle:
         argv = [str(a) for a in argv]
@@ -220,10 +338,10 @@ class MininetCommandRunner(CommandRunner):
                 raise ValueError("capture_stderr does not support cancel_event")
             return self._run_separate(node, argv, log_path, cwd, timeout)
         # Captured PIPE output must be drained with communicate() to avoid a
-        # pipe-full deadlock; that path supports a timeout but not mid-flight
-        # cancellation, so route cancellable captured runs through start/wait.
-        if log_path is None and capture and cancel_event is None:
-            return self._run_captured(node, argv, cwd, timeout)
+        # pipe-full deadlock, so captured runs (cancellable or not) take the
+        # communicate path; start/wait would leave the pipe undrained.
+        if log_path is None and capture:
+            return self._run_captured(node, argv, cwd, timeout, cancel_event)
         handle = self._spawn(node, argv, log_path, cwd, capture=capture)
         deadline = time.monotonic() + timeout if timeout is not None else None
         return self.wait(handle, deadline=deadline, cancel_event=cancel_event)
@@ -262,21 +380,43 @@ class MininetCommandRunner(CommandRunner):
             log_path=log_path,
         )
 
-    def _run_captured(self, node, argv, cwd, timeout) -> CommandResult:
-        """One-shot capture path (PIPE) using communicate to avoid deadlock."""
+    def _run_captured(
+        self, node, argv, cwd, timeout, cancel_event=None
+    ) -> CommandResult:
+        """One-shot capture path (PIPE) using communicate to avoid deadlock.
+
+        communicate() keeps what it has read across TimeoutExpired, so it is
+        called in short slices to notice ``cancel_event``; output written
+        before a timeout or cancellation is still returned.
+        """
         handle = self._spawn(node, argv, None, cwd, capture=True)
         proc = handle._proc
+        deadline = time.monotonic() + timeout if timeout is not None else None
         timed_out = False
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        cancelled = False
+        while True:
+            step = 0.1 if cancel_event is not None else None
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                step = remaining if step is None else min(step, remaining)
+            try:
+                out, _ = proc.communicate(timeout=step)
+                break
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                elif cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                else:
+                    continue
             _terminate_proc(proc)
             out, _ = proc.communicate()
+            break
         return CommandResult(
             returncode=proc.returncode,
             stdout=_decode(out),
             timed_out=timed_out,
+            cancelled=cancelled,
             log_path=None,
         )
 
@@ -331,6 +471,83 @@ class MininetCommandRunner(CommandRunner):
             handle._proc.kill()
         except ProcessLookupError:
             pass
+
+
+class PipedProcess:
+    """A long-lived root-namespace process spoken to over stdin/stdout pipes.
+
+    CommandRunner only knows fire-and-wait commands whose output goes to a log
+    file. A line-protocol peer such as ``ceforeemu-runner`` needs both pipes
+    open for its whole life, so this is the seam's second, narrower shape:
+    the caller gets byte-level pipe operations and a terminate that escalates,
+    never the ``Popen`` itself. stderr goes to a file because a pipe nobody
+    drains would block the peer once it fills (ceforeemu-runner logs every
+    libcefore error to stderr from its reactor thread).
+    """
+
+    def __init__(self, argv: Sequence[str], *, stderr_path: str):
+        self.argv = [str(a) for a in argv]
+        with open(stderr_path, "ab") as stderr_file:
+            # Popen dups the fd, so closing ours right away leaks nothing.
+            self._proc = subprocess.Popen(
+                self.argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                # 2026-12-08 review fix: in Python's process group a terminal
+                # Ctrl-C killed the peer at once, so ops it still ran ended
+                # with no result instead of being cancelled by the caller's
+                # cleanup. Its own session keeps terminal signals away; the
+                # owner ends it through terminate() (signals the pid itself)
+                # or stdin EOF, which also reaches it if Python dies outright.
+                start_new_session=True,
+            )
+
+    @property
+    def pid(self) -> int:
+        """The process id, for signalling or inspecting the peer from outside."""
+        return self._proc.pid
+
+    def stdout_fd(self) -> int:
+        """Raw stdout descriptor, for poll()-driven non-blocking reads."""
+        assert self._proc.stdout is not None
+        return self._proc.stdout.fileno()
+
+    def close_stdout(self) -> None:
+        """Release the stdout pipe once its reader is done with it.
+
+        The Popen object outlives the reader (the owner still reaps and
+        inspects the process), so the descriptor would otherwise stay open
+        until garbage collection, one leaked fd per runner.
+        """
+        assert self._proc.stdout is not None
+        self._proc.stdout.close()
+
+    def write(self, data: bytes) -> None:
+        """Write and flush; raises BrokenPipeError once the peer is gone."""
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(data)
+        self._proc.stdin.flush()
+
+    def close_stdin(self) -> None:
+        """Send EOF; an already-closed or broken pipe is not an error here."""
+        assert self._proc.stdin is not None
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
+
+    def poll(self) -> Optional[int]:
+        """Exit status if the process has exited, else None; never blocks."""
+        return self._proc.poll()
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        """Reap the process; raises subprocess.TimeoutExpired on timeout."""
+        return self._proc.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        """SIGTERM, then SIGKILL if the process does not exit within 2 s."""
+        _terminate_proc(self._proc)
 
 
 class _FakeHandle(CommandHandle):

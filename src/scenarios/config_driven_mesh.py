@@ -16,6 +16,7 @@ from pathlib import Path
 from ..core.addressing import AddressingScheme, DEFAULT_NETWORK_CIDR
 from ..runtime.bridge_args import parse_bridge_args
 from ..runtime.bridge_root import BridgeManager
+from ..runtime.ceforeemu_net import CeforeEmuNet
 from ..runtime.daemon_logs import HostLogScope
 from ..runtime.scenario_setup import (
     MeshBuildSpec,
@@ -98,7 +99,17 @@ class ConfigDrivenMeshScenario(BaseScenario):
         return self.topo
 
     def create_mininet(self, topo, **kwargs):
-        """Create Mininet with TCLink for bandwidth-capable links."""
+        """Create the network: ceforeemu-net when configured, else TCLink Mininet.
+
+        ``ceforeemu_net`` (config key / ``--ceforeemu-net``) names the
+        binary; null keeps Mininet. The topo.json it builds from lands in
+        the run directory, so the run's artifacts show what was built.
+        """
+        binary = getattr(self.args, "ceforeemu_net", None)
+        if binary:
+            return CeforeEmuNet(
+                topo, binary, topo_json_path=self.run_dir / "ceforeemu-net-topo.json"
+            )
         return create_tclink_mininet(topo, **kwargs)
 
     def daemon_log_collection_scope(self):

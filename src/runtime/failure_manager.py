@@ -6,7 +6,19 @@ from typing import Any, Callable
 from mininet.log import info
 
 from ..core.flap_state import FlapState
+from .ceforeemu_net import CeforeEmuNetError
 from .links import set_node_links_state
+
+# What a failed host down/up raises on either backend: Mininet's link calls
+# fail with AssertionError or OSError, ceforeemu-net's `link` with
+# CeforeEmuNetError. Each is recorded as a failed host_down/host_up and
+# flapping goes on; anything else is a bug and still propagates.
+# 2026-12-08 review fix: CeforeEmuNetError was missing, so one failed
+# `ceforeemu-net link` killed the flap thread silently. It stays a
+# RuntimeError rather than an OSError: it also reports a command that timed
+# out or named interfaces wrongly, which carry no errno, and an OSError
+# subclass would be swallowed by every `except OSError` file-cleanup handler.
+LINK_STATE_ERRORS = (AssertionError, OSError, CeforeEmuNetError)
 
 
 def _record_flap(sink, event_type, host_idx, success, error):
@@ -71,7 +83,7 @@ def periodic_host_flap(
                             )
                             success = False
                             error = f"host-up callback failed: {exc}"
-                except (AssertionError, OSError) as exc:
+                except LINK_STATE_ERRORS as exc:
                     if not quiet:
                         info(f"\n[flap] failed to up {host_name}: {exc}\n")
                     success = False
@@ -111,7 +123,7 @@ def periodic_host_flap(
                 error = None
                 try:
                     set_node_links_state(net, host_name, "down")
-                except (AssertionError, OSError) as exc:
+                except LINK_STATE_ERRORS as exc:
                     if not quiet:
                         info(f"\n[flap] failed to down {host_name}: {exc}\n")
                     success = False
@@ -283,7 +295,7 @@ class FlexibleFailureManager:
                     error = None
                     try:
                         set_node_links_state(net, host_name, "down")
-                    except (AssertionError, OSError) as exc:
+                    except LINK_STATE_ERRORS as exc:
                         if not quiet:
                             info(
                                 f"[failure] cycle {cycle_idx}: failed to down {host_name}: {exc}\n"
@@ -320,7 +332,7 @@ class FlexibleFailureManager:
                                         )
                                         success = False
                                         error = f"host-up callback failed: {exc}"
-                            except (AssertionError, OSError) as exc:
+                            except LINK_STATE_ERRORS as exc:
                                 if not quiet:
                                     info(
                                         f"[failure] cycle {cycle_num}: failed to up {host_name}: {exc}\n"

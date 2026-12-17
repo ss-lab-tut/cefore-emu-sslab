@@ -19,7 +19,7 @@ from ..core.config.loader import (
 )
 from ..core.artifacts import topo_png_default_name
 from ..core.debug import build_debug_config
-from ..core.paths import resolve_run_dir, resolve_run_path
+from ..core.paths import resolve_executable, resolve_run_dir, resolve_run_path
 from ..core.tee import Tee
 from ..runtime.forwarding import resolve_forwarding_config
 from .args import (
@@ -97,6 +97,20 @@ def bootstrap_scenario(
             "prefix_routes is not supported by the connect scenario "
             "(ceforeemu-connect); it is scoped to the disaster scenario only"
         )
+    # --bridge is CLI-only, so validate_merged_args never sees it; the
+    # validator's ceforeemu_net check covers the config-side bridges/ext.
+    if getattr(args, "ceforeemu_net", None) and getattr(args, "bridge", None):
+        errors.append("bridge is not supported with ceforeemu_net yet")
+    # Every host command execs this binary, some with cwd=run_dir, so it is
+    # pinned to an absolute path here, before anything runs. A non-string or
+    # blank value already has its own validation error above.
+    binary = getattr(args, "ceforeemu_net", None)
+    if isinstance(binary, str) and binary.strip():
+        resolved = resolve_executable(binary)
+        if resolved is None:
+            errors.append(f"ceforeemu_net: {binary} not found on PATH")
+        else:
+            args.ceforeemu_net = resolved
     # special_config_merge entries bypass ordinary config_option_keys() so raw
     # validation owns them. That keeps unfinished blocks like
     # forwarding_config: null visible instead of disappearing during merge.

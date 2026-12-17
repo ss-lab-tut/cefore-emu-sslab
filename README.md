@@ -24,6 +24,8 @@
   - [Timed Events (YAML)](#timed-events-yaml)
   - [compute_call Events](#compute_call-events)
   - [Events under ceforeemu-connect](#events-under-ceforeemu-connect)
+  - [Native content runner (native_content_runner)](#native-content-runner-native_content_runner)
+  - [Network backend (ceforeemu_net)](#network-backend-ceforeemu_net)
   - [Monitoring](#monitoring)
   - [Cache Configuration (cache_config)](#cache-configuration-cache_config)
   - [Failure Scenarios (failure_scenarios)](#failure-scenarios-failure_scenarios)
@@ -267,6 +269,45 @@ Related behavior:
 ### Events under ceforeemu-connect
 
 `ceforeemu-connect` uses `put` and `pubsub_pub` events only to identify publishers, program URI-specific FIB entries, and seed publications before opening its CLI. It warns and does not automatically execute `get`, `pubsub_sub`, or `ccninfo` events. Legacy top-level content keys are not restored.
+
+### Native content runner (native_content_runner)
+
+By default every content op runs as a Cefore CLI process on one worker thread, one after another. Cefore 0.12.0's `cefgetfile` and `cefputfile` each sleep 1 s before they exit, `ccninfo` holds the worker for its whole reply window (5 s by default) and `cefpubfile` until its publication ends, so events scheduled close together start seconds late. Set `native_content_runner` to the path of a `ceforeemu-runner` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-runner`) to send `get`, `put`, `pubsub_pub`, `pubsub_sub` and `ccninfo` events to that one process instead. Each op then starts when its event fires:
+
+```yaml
+native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
+```
+
+The CLI flag is `--native-content-runner PATH` (disaster only). Leave the key out or set it to `null` to keep the CLI path. An empty string is a config error.
+
+- results.json rows keep the CLI path's shape, `out_file` and `log_file`, and are judged by the same rules from what the matching CLI run would have reported. The log file holds the runner's JSON result line. When a get succeeds, the log file also gets the line `[ceforeemu-runner] Completed to get all the chunks.`, and when Trigger Data ends a pub, `[ceforeemu-runner] Receive Trigger Data, finish application.`, so `ceforeemu-log` judges them the way it judges a `cefgetfile` or `cefpubfile` log. A ccninfo's log holds only what `ccninfo` would have printed (the runner's `stdout`), so the reply, responder and route are parsed from it as before. `exit_code` is `0` for ok, `1` for a failed op, `-15` for an op that was cancelled when `wait_all` hit its deadline or the experiment stopped, and `null` when the runner crashed or never answered. A sub reads as a killed `cefsubfile` (`-15`, judged by a non-empty `RNP0x*.out` as before; `1` if it never reached cefnetd), a pub that reached its deadline as a killed `cefpubfile` (`-15`), and a ccninfo as `ccninfo`'s exit (`0`; a missing reply fails it).
+- An event that uses a flag the runner has no equivalent for stays on the CLI worker: `valid_algo`, `port_num`, `owner_only` or `sg` on a `get`; `valid_algo` or `port_num` on a `put`; `ti_valid_algo`, `rd_valid_algo` or `port_num` in `pub_opts`; `ri_valid_algo`, `td_valid_algo` or `port_num` in `sub_opts`; `valid_algo: rsa-sha256` on a `ccninfo` (`crc32c` goes to the runner). A float in a whole-number field goes to the runner as the integer the CLI tool's `atoi` reads from it: `3000.0` as `3000`, `10.5` as `10`.
+- At most 32 ops are in flight per host (cefnetd 0.12.0 keeps at most 64 app faces and closes any connect past them). A ccninfo counts for its reply window. A sub takes no slot: it starts when its event fires, as `cefsubfile` does, and a sub that listens until its pub is done must not hold back the host's gets. More than about 30 subs listening on one host at once can therefore leave a native get without a face, where the CLI worker would not. Further ops queue in submission order. Gets of one URI on one host write the same `out_file`, so they run one at a time: the next one starts only after the previous one's record is written, because the runner deletes an existing `out_file` when a get starts. Other ops on that host may start ahead of a waiting one.
+- That hold-back covers native gets only. A `get` that stays on the CLI worker (see above) and a native `get` of the same URI on the same host can run at the same time and write the same `out_file` and log file, so one can delete or overwrite the other's output and either record can be judged from the other's file. Give such gets different URIs or hosts.
+- Ops no longer wait for each other. On the CLI worker a `get` scheduled after a `put` starts only once that put has finished. On the runner both start when their events fire, so a `get` can run before an earlier `put` of the same URI has finished publishing, and results arrive in completion order, not in event order.
+- A pub still waits `pubsub_sub_startup_grace` before it starts, so its subscribers can register, but on a timer of its own. On the CLI worker every op submitted after a pub waits through its grace and then its whole `cefpubfile` run.
+- Two subs of one URI on one host share one output directory, and the runner refuses a sub while another still writes its directory (`open out_dir: in use by a sub in flight`). So a native sub that finds an earlier one there waits until that one has been ended (below) and recorded, then starts on an emptied directory, its wait counted from then. When a pub claimed the earlier sub, the CLI worker starts the second at that same moment, because that pub holds the worker until it has ended and recorded the earlier sub, so both paths record the same. When none did, the CLI worker starts the second at once, both listen, and the second deletes the first's files. Either way, a pub of the URI that fires while the second sub waits reaches it on the CLI worker, which starts that pub only after the sub, but not on the runner. A sub still waiting when `wait_all` hits its deadline or the experiment stops is dropped unrecorded.
+- That wait covers native subs only. A `pubsub_sub` that stays on the CLI worker (see above) and a native sub of the same URI on the same host share the output directory too, and whichever starts second clears the other's `RNP0x*.out` files, even while a claimed earlier sub is still waiting to be recorded, so that sub can be judged failed. Give such subs different URIs or hosts.
+- Subs end when the CLI path kills `cefsubfile`, which never exits on its own: a pub claims every sub pending on its URI when it starts, and each claimed sub ends once that pub is done and the sub's `sub_opts.wait` (else the URI's pub `lifetime` + 5 s, else 30 s) has passed. A sub no pub claimed ends at `wait_all`, once its wait has passed, or at stop. So a sub whose wait runs out before its pub fires still receives the publication, on both paths. The runner gets a one-day `deadline_ms` for a sub and an `end` line at that moment. Other deadlines are the CLI path's: a pub until the latest claimed sub's wait or its `lifetime`, whichever is later, + 5 s, a ccninfo at most 10 s, a get or put 60 s. The runner's stderr goes to `<phase>_ceforeemu-runner.stderr.log` in the run directory.
+- `ceforeemu-log` judges a native put as failed. Its put rule needs a `[cefputfile] <field> = <value>` line, and only `cefputfile` writes those; a line with that prefix from the runner would misstate who wrote it, so none is written. results.json still judges the put from its exit code. It also shows no throughput, goodput or jitter for a native get, because the runner's log line has none of `cefgetfile`'s statistics. The get's success is still judged correctly.
+
+### Network backend (ceforeemu_net)
+
+By default Mininet builds the experiment network. Set `ceforeemu_net` to the path of a `ceforeemu-net` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-net -p ceforeemu-shell`) to build the same network with it instead. It creates the same hosts (`hN`, one network namespace each), switches (`sM`, Linux bridges) and interfaces (`hN-ethK`) in milliseconds rather than seconds, without OVS or a controller:
+
+```yaml
+ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
+```
+
+The CLI flag is `--ceforeemu-net PATH` (disaster and `ceforeemu-connect`). Leave the key out or set it to `null` to keep Mininet. An empty string is a config error. A relative path is taken from the directory you start the run in; a bare name is looked up on `PATH` (under `sudo`, that is sudo's `secure_path`), and a name not found there is a config error.
+
+- Addresses, FIB, daemons, events and results are unchanged: host commands run through `ceforeemu-net exec hN --`, which changes only the network namespace, as Mininet's hosts do. results.json and monitor.json keep their shape.
+- `link_down`/`link_up`, `host_down`/`host_up` (and `failure_scenarios`), `bw_set` and `--bw` use `ceforeemu-net link` and `ceforeemu-net bw`. Their bandwidth must be between 0.001 and 1000 Mbit (`ceforeemu-net bw` refuses the rest), or the run fails with a config error before the network is built.
+- The run directory gets `ceforeemu-net-topo.json`, the topology that was built.
+- Without `--no-cli`, the run ends in `ceforeemu-shell` (looked up beside the `ceforeemu-net` binary) instead of Mininet's CLI. If it is not there, the run skips the shell.
+- Teardown is `ceforeemu-net down`, which also kills any process left in the hosts. It does not run `mn -c`.
+- Not supported yet: `bridges`, `--bridge` and `ext`. A run that sets them fails with a config error.
+- The `linear` and `mesh` subcommands still use Mininet.
 
 ### Monitoring
 

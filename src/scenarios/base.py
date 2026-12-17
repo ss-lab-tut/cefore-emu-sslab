@@ -7,6 +7,7 @@ from typing import cast
 from mininet.cli import CLI
 from mininet.log import info
 
+from ..runtime.ceforeemu_net import CeforeEmuNet
 from ..runtime.cleanup import cleanup_all
 from ..runtime.template import cleanup_node_dirs
 
@@ -101,7 +102,14 @@ class BaseScenario(ABC):
         """Hook run immediately after the CLI returns."""
 
     def run_cli(self, net):
-        """Enter the interactive CLI. Override only to change the CLI itself."""
+        """Enter the interactive CLI. Override only to change the CLI itself.
+
+        A ceforeemu-net run gets ceforeemu-shell, the CLI built for it:
+        Mininet's CLI needs Mininet Node objects that run has none of.
+        """
+        if isinstance(net, CeforeEmuNet):
+            net.interact()
+            return
         CLI(net)
 
     def shutdown_runtime_resources(self):

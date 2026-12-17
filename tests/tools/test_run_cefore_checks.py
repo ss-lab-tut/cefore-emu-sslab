@@ -571,3 +571,20 @@ def test_restart_logs_matching_case_passes(tmp_path):
     checker.validate_host_app_restart_logs(
         "min_host_app_restart", tmp_path, {0: 1, 1: 2, 2: 1}
     )
+
+
+def test_net_down_names_the_ceforeemu_experiment(monkeypatch, tmp_path):
+    """A bare `ceforeemu-net down` removes the default experiment, not the
+    one CeforeEmu builds, so a case `timeout` killed left its network up."""
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return checker.subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(checker.subprocess, "run", fake_run)
+    binary = tmp_path / "ceforeemu-net"
+    checker.net_down(tmp_path, binary)
+    assert calls == [
+        ["sudo", "-n", str(binary), "down", "--experiment", "ceforeemu"]
+    ]

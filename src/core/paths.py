@@ -1,5 +1,7 @@
 """Common path constants."""
 
+import os
+import shutil
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,6 +38,25 @@ def resolve_run_dir(args: Any) -> Path:
     run_dir = Path(base) / dir_name
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
+
+
+def resolve_executable(value: str) -> str | None:
+    """Turn a configured program into an absolute path, as the shell would find it.
+
+    A value with a ``/`` is a path, taken relative to the directory the run
+    was started from; a bare name is looked up on ``PATH``. Returns None for a
+    bare name ``PATH`` does not have. Whether a path names an existing file is
+    left to the first exec, which reports it.
+
+    2026-12-08 review fix: host commands run with ``cwd`` set to the run
+    directory, so a relative binary path kept as given resolved against the
+    wrong directory and every daemon start failed. Resolving once, where the
+    config is read, fixes every later exec.
+    """
+    if "/" in value:
+        return os.path.abspath(value)
+    found = shutil.which(value)
+    return os.path.abspath(found) if found is not None else None
 
 
 def ensure_within_run_dir(run_dir: Path, target: Path) -> Path:

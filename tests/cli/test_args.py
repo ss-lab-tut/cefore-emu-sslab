@@ -159,6 +159,7 @@ _CONNECT_DESTS = {
     "config",
     "topo_png",
     "script_log",
+    "ceforeemu_net",
     "no_script_log",
     "topo_layout",
     "num",
@@ -181,6 +182,7 @@ _CONNECT_FORBIDDEN_DESTS = {
     "warmup_get_interval",
     "warmup_only_cache_nodes",
     "webui_port",
+    "native_content_runner",
 }
 
 

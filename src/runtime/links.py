@@ -3,6 +3,7 @@
 from mininet.log import info
 
 from ..core.topology import TopologyModel
+from .ceforeemu_net import CeforeEmuNet
 
 
 def find_link(mesh_links, host_a, host_b):
@@ -34,6 +35,13 @@ def link_up(net, mesh_links, host_a, host_b):
 
 def set_node_links_state(net, node_name, state):
     """Set state of all links connected to a node."""
+    if isinstance(net, CeforeEmuNet):
+        # Same effect as the Link walk below: every switch the node links to
+        # gets configLinkStatus(node, switch, state). ceforeemu-net keeps no
+        # Mininet Link objects to walk, so the planned topology names them.
+        for switch in net.switches_of(node_name):
+            net.configLinkStatus(node_name, switch, state)
+        return
     node = net.get(node_name)
     for link in net.links:
         if link.intf1.node == node:

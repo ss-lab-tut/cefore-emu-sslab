@@ -2,6 +2,7 @@
 
 from mininet.log import info
 
+from .ceforeemu_net import CeforeEmuNet
 from .links import find_link
 
 
@@ -9,11 +10,18 @@ def set_link_bandwidth(net, node_a, node_b, bandwidth):
     """Set bandwidth on link between two nodes.
 
     Args:
-        net: Mininet network instance.
+        net: Mininet network instance, or a CeforeEmuNet.
         node_a: First node name.
         node_b: Second node name.
         bandwidth: Bandwidth in Mbps.
     """
+    if isinstance(net, CeforeEmuNet):
+        # ceforeemu-net has no Link/Intf objects to configure; its `bw`
+        # shapes both ends of every node_a-node_b link, as the two
+        # intf.config(bw=...) calls below do for each Mininet TCLink.
+        net.set_bw(node_a, node_b, bandwidth)
+        info(f"set bw {bandwidth} Mbps between {node_a} and {node_b}\n")
+        return
     for link in net.linksBetween(net.get(node_a), net.get(node_b)):
         link.intf1.config(bw=bandwidth)
         link.intf2.config(bw=bandwidth)

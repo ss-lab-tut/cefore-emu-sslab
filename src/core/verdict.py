@@ -72,8 +72,14 @@ class Verdict:
     artifact_path: str | None = None
 
 
-def from_runtime_get(exit_code: int, log_text: str, output_nonempty: bool) -> Verdict:
-    """Judge a cefgetfile run from exit code, log text, and output presence."""
+def from_runtime_get(
+    exit_code: int | None, log_text: str, output_nonempty: bool
+) -> Verdict:
+    """Judge a cefgetfile run from exit code, log text, and output presence.
+
+    ``exit_code`` is None when no exit status exists (a native-runner op
+    whose runner died before answering); None is never success.
+    """
     has_completed = COMPLETED_MARKER in log_text
     return Verdict(
         op_type="get",
@@ -84,7 +90,7 @@ def from_runtime_get(exit_code: int, log_text: str, output_nonempty: bool) -> Ve
     )
 
 
-def from_runtime_put(exit_code: int) -> Verdict:
+def from_runtime_put(exit_code: int | None) -> Verdict:
     """Judge a cefputfile run; the exit code is the only runtime evidence."""
     return Verdict(
         op_type="put",

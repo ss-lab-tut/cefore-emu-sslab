@@ -25,7 +25,7 @@ def timestamp_utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def detect_get_success(log_path: Path, out_path: Path, exit_code: int) -> Verdict:
+def detect_get_success(log_path: Path, out_path: Path, exit_code: int | None) -> Verdict:
     """Evaluate cefgetfile success using exit code, log, and output file."""
     log_text = ""
     if log_path.exists():
@@ -34,7 +34,7 @@ def detect_get_success(log_path: Path, out_path: Path, exit_code: int) -> Verdic
     return from_runtime_get(exit_code, log_text, has_out)
 
 
-def detect_put_success(exit_code: int) -> Verdict:
+def detect_put_success(exit_code: int | None) -> Verdict:
     """Evaluate cefputfile success; the exit code is the only runtime evidence."""
     return from_runtime_put(exit_code)
 

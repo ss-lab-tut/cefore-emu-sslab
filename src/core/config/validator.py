@@ -482,6 +482,35 @@ OPTION_SPECS = {
         block=("disaster",),
         cli_order=210,
     ),
+    # Opt-in: null keeps every content op on the CLI worker. A path sends
+    # timed content events to that ceforeemu-runner binary (ferrocef repo)
+    # instead, so they start on time rather than one by one behind the CLI
+    # tools' waits (cefgetfile/cefputfile's 1 s exit sleep, ccninfo's reply
+    # window, a whole cefpubfile run).
+    "native_content_runner": OptionSpec(
+        "native_content_runner",
+        "str",
+        nullable=True,
+        flag="--native-content-runner",
+        metavar="PATH",
+        help="run content events through this ceforeemu-runner binary (default: CLI tools)",
+        block=("disaster",),
+        cli_order=220,
+    ),
+    # Opt-in: null keeps Mininet. A path builds the experiment network with
+    # that ceforeemu-net binary (ferrocef repo) instead: the same hN/sM/hN-ethK
+    # topology in milliseconds rather than seconds, with ceforeemu-shell (from
+    # the same build directory) as the interactive CLI.
+    "ceforeemu_net": OptionSpec(
+        "ceforeemu_net",
+        "str",
+        nullable=True,
+        flag="--ceforeemu-net",
+        metavar="PATH",
+        help="build the network with this ceforeemu-net binary (default: Mininet)",
+        block=("disaster", "connect"),
+        cli_order=230,
+    ),
     "script_log": OptionSpec(
         "script_log",
         "str",
@@ -1466,6 +1495,9 @@ class _EventCheckContext:
     no_cli: Any
     results_json: Any
     host_apps: Any
+    # Truthy when the run builds its network with ceforeemu-net, whose `bw`
+    # accepts a narrower range than Mininet's TCLink.
+    ceforeemu_net: Any
 
 
 def _validate_required_fields(
@@ -1559,6 +1591,8 @@ def _validate_bw_set_event(
         errors.append(f"{prefix} missing required field 'bandwidth'")
     elif not _is_number(event["bandwidth"]) or event["bandwidth"] < 0:
         errors.append(f"{prefix}.bandwidth must be a non-negative number")
+    elif ctx.ceforeemu_net and not _in_ceforeemu_net_bw_range(event["bandwidth"]):
+        errors.append(f"{prefix}.bandwidth {_CEFOREEMU_NET_BW_RANGE}")
     return errors
 
 
@@ -1914,6 +1948,7 @@ def _validate_events(errors, config):
                 no_cli=config.get("no_cli"),
                 results_json=config.get("results_json"),
                 host_apps=config.get("host_apps"),
+                ceforeemu_net=config.get("ceforeemu_net"),
             )
             for idx, event in enumerate(config["events"]):
                 if not isinstance(event, dict):
@@ -2009,6 +2044,87 @@ def _validate_events(errors, config):
                     )
 
 
+def _validate_native_content_runner(errors, config):
+    """Reject an empty native_content_runner path.
+
+    2026-12-08 review fix: "" passed the flat str check and then meant "CLI
+    path" (DisasterScenario treats a falsy path as unset), so a config whose
+    only reason to set the key is to switch the runner on silently did not.
+    null is the one way to say "CLI path". Whether the path exists is left to
+    ContentOperationRunner.start(), which fails before any event fires: like
+    every other path key here (topo_png, script_log, put file, host_apps
+    argv), validation reads only the config, not the filesystem.
+    """
+    value = config.get("native_content_runner")
+    if isinstance(value, str) and not value.strip():
+        errors.append("native_content_runner must be a non-empty path or null")
+
+
+# `ceforeemu-net bw` refuses rates outside these (ferrocef crates/net tc.rs
+# MIN_MBIT/MAX_MBIT): under 0.001 Mbit tc's HTB rejects the rate with its
+# 15k burst, and 1000 Mbit is the cap Mininet's TCLink also enforces. Mininet
+# instead accepts 0 and warns above 1000, so only ceforeemu_net runs check.
+_CEFOREEMU_NET_MIN_MBIT = 0.001
+_CEFOREEMU_NET_MAX_MBIT = 1000.0
+_CEFOREEMU_NET_BW_RANGE = (
+    f"must be between {_CEFOREEMU_NET_MIN_MBIT:g} and "
+    f"{_CEFOREEMU_NET_MAX_MBIT:g} Mbit with ceforeemu_net"
+)
+
+
+def _in_ceforeemu_net_bw_range(mbit: float) -> bool:
+    return _CEFOREEMU_NET_MIN_MBIT <= mbit <= _CEFOREEMU_NET_MAX_MBIT
+
+
+def _validate_ceforeemu_net_bw_args(errors, bw_args):
+    """Reject `bw` entries ("nodeA,nodeB,mbps") ceforeemu-net would refuse.
+
+    2026-12-08 review fix: these used to fail at `ceforeemu-net bw` during
+    setup, after the network was built. An entry whose shape or number does
+    not parse is left to parse_bw_args, which already reports it.
+    """
+    if not isinstance(bw_args, list):
+        return
+    for entry in bw_args:
+        parts = entry.split(",") if isinstance(entry, str) else []
+        if len(parts) != 3:
+            continue
+        try:
+            mbit = float(parts[2])
+        except ValueError:
+            continue
+        if not _in_ceforeemu_net_bw_range(mbit):
+            errors.append(f"bw {entry}: bandwidth {_CEFOREEMU_NET_BW_RANGE}")
+
+
+def _validate_ceforeemu_net(errors, config):
+    """Reject an empty ceforeemu_net path and what that backend cannot build.
+
+    "" would mean "Mininet" downstream (a falsy path is unset), so a config
+    whose only reason to set the key is to switch backends would silently not;
+    null is the one way to say Mininet, as for native_content_runner.
+
+    2026-12-08: bridges and ext attach the root namespace or a physical
+    interface to the running topology, through Mininet's root Node and host
+    pid. The ceforeemu-net backend does not port those paths yet, so a run
+    that asks for them fails here, before any network exists, instead of
+    failing halfway through setup. The CLI-only --bridge flag never reaches
+    this dict; cli.bootstrap rejects it.
+    """
+    value = config.get("ceforeemu_net")
+    if isinstance(value, str) and not value.strip():
+        errors.append("ceforeemu_net must be a non-empty path or null")
+        return
+    if not value:
+        return
+    for key in ("bridges", "ext"):
+        if config.get(key):
+            errors.append(f"{key} is not supported with ceforeemu_net yet")
+    # bw_set events are checked with the other bw_set rules, through
+    # _EventCheckContext.ceforeemu_net, so their repeat restores are too.
+    _validate_ceforeemu_net_bw_args(errors, config.get("bw"))
+
+
 def validate_config(config: dict[str, Any]) -> list[str]:
     """Validate configuration and return list of errors.
 
@@ -2037,6 +2153,9 @@ def validate_config(config: dict[str, Any]) -> list[str]:
         value = config["cefnetd_timeout"]
         if not _is_number(value) or value <= 0:
             errors.append("cefnetd_timeout must be a positive number")
+
+    _validate_native_content_runner(errors, config)
+    _validate_ceforeemu_net(errors, config)
 
     _validate_cache_config(errors, config, config.get("hosts"))
     _validate_forwarding_config(errors, config)
