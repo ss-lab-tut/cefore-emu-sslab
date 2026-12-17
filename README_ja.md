@@ -24,7 +24,7 @@
   - [タイムドイベント (YAML)](#タイムドイベント-yaml)
   - [compute_call イベント](#compute_call-イベント)
   - [ceforeemu-connect でのイベント](#ceforeemu-connect-でのイベント)
-  - [ネイティブ get/put ランナー (native_content_runner)](#ネイティブ-getput-ランナー-native_content_runner)
+  - [ネイティブコンテンツランナー (native_content_runner)](#ネイティブコンテンツランナー-native_content_runner)
   - [ネットワークバックエンド (ceforeemu_net)](#ネットワークバックエンド-ceforeemu_net)
   - [モニタリング](#モニタリング)
   - [キャッシュ設定 (cache_config)](#キャッシュ設定-cache_config)
@@ -270,9 +270,9 @@ results.json のレコードは三値の `outcome` と `detail` dict（`http_sta
 
 `ceforeemu-connect` は `put` と `pubsub_pub` イベントのみを、パブリッシャの判定、URI 別 FIB の設定、CLI 開始前の publication の seed に使います。`get`、`pubsub_sub`、`ccninfo` は自動実行せず警告を出します。トップレベルの legacy content key は復活しません。
 
-### ネイティブ get/put ランナー (native_content_runner)
+### ネイティブコンテンツランナー (native_content_runner)
 
-既定ではコンテンツ操作はすべて 1 本のワーカースレッド上で Cefore CLI プロセスとして実行される。Cefore 0.12.0 の `cefgetfile` / `cefputfile` は終了前に 1 秒 sleep するため、近い時刻に予定した `get` / `put` は数秒遅れて始まる。`native_content_runner` に `ceforeemu-runner` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-runner`）のパスを指定すると、`get` と `put` はその 1 プロセスに送られ、イベント発火時に開始する。
+既定ではコンテンツ操作はすべて 1 本のワーカースレッド上で Cefore CLI プロセスとして順に実行される。Cefore 0.12.0 の `cefgetfile` / `cefputfile` は終了前に 1 秒 sleep し、`ccninfo` は応答待ちの間（既定 5 秒）、`cefpubfile` は publication が終わるまでワーカーを占有するため、近い時刻に予定したイベントは数秒遅れて始まる。`native_content_runner` に `ceforeemu-runner` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-runner`）のパスを指定すると、`get` / `put` / `pubsub_pub` / `pubsub_sub` / `ccninfo` はその 1 プロセスに送られ、イベント発火時に開始する。
 
 ```yaml
 native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
@@ -280,12 +280,14 @@ native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
 
 CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを省略するか `null` にすると CLI 経路のまま。空文字列は設定エラーになる。
 
-- results.json の行は CLI 経路と同じ形・同じ `out_file` / `log_file` を保つ。ログファイルにはランナーの JSON 結果行が入る。成功した get には `[ceforeemu-runner] Completed to get all the chunks.` の行も書くので、`ceforeemu-log` は `cefgetfile` のログと同じように判定する。`exit_code` は成功 `0`、失敗 `1`、`wait_all` の期限切れや実験停止で取り消された操作は `-15`、ランナーのクラッシュや無応答は `null`。
-- `pubsub_sub` / `pubsub_pub` / `ccninfo` は CLI ワーカーのまま。`valid_algo` / `port_num` / `owner_only` / `sg` を指定した `get` / `put` も、ランナーに相当機能がないため CLI ワーカーで実行する。整数の項目に浮動小数点数を指定した場合は、CLI ツールの `atoi` が読む整数にしてランナーに送る（`3000.0` は `3000`、`10.5` は `10`）。
-- ホストごとの同時実行は最大 32（cefnetd のアプリ face 上限は 64）。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行する。ランナーは get の開始時に既存の `out_file` を消すため、次の get は前の get の記録が書き終わってから始まる。待っている get より後の別の操作が先に始まることがある。
+- results.json の行は CLI 経路と同じ形・同じ `out_file` / `log_file` を保ち、対応する CLI 実行が返したはずの結果から同じ規則で判定する。ログファイルにはランナーの JSON 結果行が入る。成功した get には `[ceforeemu-runner] Completed to get all the chunks.`、Trigger Data で終わった pub には `[ceforeemu-runner] Receive Trigger Data, finish application.` の行も書くので、`ceforeemu-log` は `cefgetfile` / `cefpubfile` のログと同じように判定する。ccninfo のログには `ccninfo` が出力したはずの内容（ランナーの `stdout`）だけを書くので、応答・応答ノード・経路はこれまでどおりそこから読む。`exit_code` は成功 `0`、失敗 `1`、`wait_all` の期限切れや実験停止で取り消された操作は `-15`、ランナーのクラッシュや無応答は `null`。sub は期限で止めた `cefsubfile` として扱い（`-15`、成否はこれまでどおり空でない `RNP0x*.out` で判定。cefnetd に届かなかったときは `1`）、ccninfo は `ccninfo` の終了コード（`0`。応答がなければ失敗）として扱う。
+- ランナーに相当機能のないフラグを使うイベントは CLI ワーカーで実行する。`get` の `valid_algo` / `port_num` / `owner_only` / `sg`、`put` の `valid_algo` / `port_num`、`pub_opts` の `ti_valid_algo` / `rd_valid_algo` / `port_num`、`sub_opts` の `ri_valid_algo` / `td_valid_algo` / `port_num`、`ccninfo` の `valid_algo: rsa-sha256`（`crc32c` はランナーに送る）。整数の項目に浮動小数点数を指定した場合は、CLI ツールの `atoi` が読む整数にしてランナーに送る（`3000.0` は `3000`、`10.5` は `10`）。
+- ホストごとの同時実行は最大 32（cefnetd のアプリ face 上限は 64）。sub は期限まで、ccninfo は応答待ちの間これに数える。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行する。ランナーは get の開始時に既存の `out_file` を消すため、次の get は前の get の記録が書き終わってから始まる。待っている get より後の別の操作が先に始まることがある。
 - この待ち合わせはネイティブの get どうしに限る。CLI ワーカーに残る `get`（上記）と、同じホスト・同じ URI のネイティブ `get` は同時に動くことがあり、同じ `out_file` とログファイルに書くので、一方の出力を他方が消したり上書きしたりし、どちらの記録も他方のファイルで判定されうる。こうした get には別の URI かホストを使うこと。
 - 操作どうしは互いを待たない。CLI ワーカーでは `put` の後に予定した `get` はその put の終了後に始まる。ランナーでは両方ともイベント発火時に始まるので、同じ URI の先行 `put` の公開が終わる前に `get` が動くことがあり、結果はイベント順ではなく完了順に届く。
-- 各操作の制限時間は 60 秒。ランナーの stderr は実行ディレクトリの `<phase>_ceforeemu-runner.stderr.log` に出る。
+- pub はこれまでどおり `pubsub_sub_startup_grace` だけ待ってから始まり、その間に subscriber が登録できるが、待つのは pub 専用のタイマーである。CLI ワーカーでは、pub の後に投入した操作はすべて、その猶予と `cefpubfile` の実行全体を待つ。
+- 同じホストで同じ URI を購読する 2 つの sub は同じ出力ディレクトリを使う。1 つ目が購読中だと、ランナーは 2 つ目を直ちに失敗させる（`open out_dir: in use by a sub in flight`）。CLI ワーカーでは両方が動き、2 つ目が 1 つ目のファイルを消す。
+- 期限は CLI 経路と同じ。sub は `sub_opts.wait`（なければその URI の pub の `lifetime` + 5 秒、それもなければ 30 秒）、pub は待っている sub の最も遅い期限と自身の `lifetime` の遅いほう + 5 秒、ccninfo は最大 10 秒、get / put は 60 秒。ランナーの stderr は実行ディレクトリの `<phase>_ceforeemu-runner.stderr.log` に出る。
 - `ceforeemu-log` はネイティブ put を失敗と判定する。put の判定には `[cefputfile] <項目> = <値>` の行が要るが、これを書くのは `cefputfile` だけで、ランナーがこの接頭辞で書くと書き手を偽ることになるため書かない。results.json では put は終了コードで正しく判定される。ネイティブ get についても、ランナーのログ行には `cefgetfile` の統計がないため、スループット・グッドプット・ジッタは表示されない。get の成否の判定は正しく行われる。
 
 ### ネットワークバックエンド (ceforeemu_net)

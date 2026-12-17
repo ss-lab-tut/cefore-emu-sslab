@@ -38,7 +38,7 @@ class EventBatchSpec:
     # can reach HostAppFleet.restart_host(); None (the default) is fine for
     # a batch that cannot contain one, e.g. disaster's put-only seed batch.
     host_app_fleet: Any = None
-    # Path of a ceforeemu-runner binary for get/put ops, or None for the CLI
+    # Path of a ceforeemu-runner binary for content ops, or None for the CLI
     # path (see ContentOperationRunner's native_runner).
     native_content_runner: str | None = None
 

@@ -10,7 +10,6 @@ import json
 import os
 import resource
 import signal
-import sys
 import time
 from argparse import Namespace
 from collections import defaultdict
@@ -33,27 +32,7 @@ from src.runtime.native_runner import (
 from src.runtime.results_sink import RecordingSink
 from tests.core.test_records import CONTENT_KEYS
 
-FAKE_RUNNER = (
-    Path(__file__).resolve().parent.parent / "fixtures" / "fake_ceforeemu_runner.py"
-)
-
 URI = "ccnx:/native/obj"
-
-
-@pytest.fixture
-def runner_bin(tmp_path):
-    """An executable that runs the fake runner under this interpreter."""
-    path = tmp_path / "ceforeemu-runner"
-    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_RUNNER}" "$@"\n')
-    path.chmod(0o755)
-    return str(path)
-
-
-@pytest.fixture
-def journal(tmp_path, monkeypatch):
-    path = tmp_path / "journal.txt"
-    monkeypatch.setenv("FAKE_RUNNER_JOURNAL", str(path))
-    return path
 
 
 def _content_runner(tmp_path, runner_bin, *, fake=None, sink=None, flap_state=None):
@@ -87,9 +66,9 @@ class _Outcomes:
             event,
             op_id=op_id,
             conf_dir=f"/nonexistent/h{host}",
+            deadline_ms=deadline_ms,
             out_file=str(tmp_path / f"out-{op_id}"),
         )
-        request["deadline_ms"] = deadline_ms
         return NativeOp(
             op_id=op_id,
             host=host,
@@ -177,13 +156,6 @@ def test_runner_failure_maps_to_a_failed_get(tmp_path, runner_bin, monkeypatch):
         "has_output_file": False,
     }
     assert "Completed to get all the chunks." not in Path(get["log_file"]).read_text()
-
-
-@pytest.fixture
-def requests_file(tmp_path, monkeypatch):
-    path = tmp_path / "requests.jsonl"
-    monkeypatch.setenv("FAKE_RUNNER_REQUESTS", str(path))
-    return path
 
 
 def _requests(path):

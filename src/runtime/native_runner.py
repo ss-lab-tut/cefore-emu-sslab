@@ -1,19 +1,23 @@
-"""Client for ``ceforeemu-runner``: timed get/put ops without the CLI's 1 s tail.
+"""Client for ``ceforeemu-runner``: timed content ops without the CLI's waits.
 
 Cefore 0.12.0's ``cefgetfile`` and ``cefputfile`` each ``usleep(1s)`` before
-they exit, and the ContentOperationRunner runs CLI ops one at a time on one
-worker thread, so ops scheduled for the same instant start seconds late. The
-native runner (the ferrocef repo's ``ceforeemu-runner``) is one long-lived
-root-namespace process that opens a libcefore face per op and answers one JSON
-line per request, so an op starts within milliseconds of being submitted.
+they exit, ``ccninfo`` holds its reply window (5 s by default) and
+``cefpubfile`` its whole publication, and the ContentOperationRunner runs CLI
+ops one at a time on one worker thread, so ops scheduled for the same instant
+start seconds late. The native runner (the ferrocef repo's
+``ceforeemu-runner``) is one long-lived root-namespace process that opens a
+libcefore face per op and answers one JSON line per request, so an op starts
+within milliseconds of being submitted.
 
 Wire contract (ferrocef README, "M1: ceforeemu-runner"):
 
 * stdin, one request per line: ``{id, op, node, conf_dir, uri, deadline_ms}``
-  plus ``out_file, chunk, pipeline`` (get) or ``file, rate, block_size,
-  expiry, cache_time`` (put). Unknown fields are rejected, not ignored.
+  plus the op's own fields (_WIRE below). Unknown fields are rejected, not
+  ignored.
 * stdout, one result per line, in completion order: ``{id, op, node, uri, ok,
-  received_at_ms, started_at_ms, finished_at_ms, chunks, bytes, error}``.
+  received_at_ms, started_at_ms, finished_at_ms, chunks, bytes, error}``, plus
+  ``delivered`` and ``rnp`` (pub), ``sessions`` (sub) or ``replies`` and
+  ``stdout`` (ccninfo).
 * stdin EOF: the runner finishes in-flight ops, then exits 0.
   SIGTERM: it drops in-flight ops and exits 1.
 
@@ -38,38 +42,124 @@ from typing import Any, Callable
 
 from mininet.log import info
 
-from ..core.verdict import COMPLETED_MARKER
-from .command_runner import PipedProcess
+from ..core.verdict import COMPLETED_MARKER, PUB_DELIVERED_MARKER
+from .command_runner import CommandResult, PipedProcess
 
-# Ops the runner implements. pubsub_pub/pubsub_sub/ccninfo stay on the CLI
-# worker: the runner has no pub/sub or ccninfo support (ferrocef M1 scope).
-NATIVE_OP_TYPES = frozenset({"get", "put"})
+# An option the CLI path turns into a flag only when it is set and not false.
+_UNSET = (None, False)
 
-# Event options whose CLI flag the runner does not implement. The runner
-# rejects unknown request fields on purpose (running without the flag's effect
-# would silently change what the op means), so an event that sets one of these
-# keeps its exact CLI meaning by falling back to the CLI worker instead.
-_CLI_ONLY_OPTIONS = {
-    "get": ("owner_only", "valid_algo", "port_num", "sg"),
-    "put": ("valid_algo", "port_num"),
+
+@dataclass(frozen=True)
+class _OpWire:
+    """How one content event type becomes a runner request."""
+
+    # The runner's name for the op.
+    op: str
+    # Fields the caller resolves and must pass to build_request (paths).
+    required: tuple[str, ...]
+    # Wire field -> the event option it carries. An unset option is left
+    # out, so the runner applies the CLI tool's own default, as the CLI path
+    # does by omitting the flag.
+    optional: dict[str, str]
+    # Event option -> the values of it the runner honors. Any other value
+    # keeps the event on the CLI worker: the runner rejects a field it does
+    # not implement on purpose (running without the flag's effect would
+    # silently change what the op means).
+    honored: dict[str, tuple]
+
+
+_WIRE: dict[str, _OpWire] = {
+    "get": _OpWire(
+        "get",
+        ("out_file",),
+        {"chunk": "chunk", "pipeline": "pipeline"},
+        {"owner_only": _UNSET, "valid_algo": _UNSET, "port_num": _UNSET, "sg": _UNSET},
+    ),
+    "put": _OpWire(
+        "put",
+        ("file",),
+        {key: key for key in ("rate", "block_size", "expiry", "cache_time")},
+        {"valid_algo": _UNSET, "port_num": _UNSET},
+    ),
+    "pubsub_pub": _OpWire(
+        "pub",
+        ("file",),
+        {
+            key: key
+            for key in (
+                "rate",
+                "block_size",
+                "expiry",
+                "cache_time",
+                "lifetime",
+                "retry_limit",
+                "target",
+            )
+        },
+        {"ti_valid_algo": _UNSET, "rd_valid_algo": _UNSET, "port_num": _UNSET},
+    ),
+    "pubsub_sub": _OpWire(
+        "sub",
+        ("out_dir",),
+        {"pipeline": "pipeline"},
+        {"ri_valid_algo": _UNSET, "td_valid_algo": _UNSET, "port_num": _UNSET},
+    ),
+    "ccninfo": _OpWire(
+        "ccninfo",
+        (),
+        {
+            "cache": "cache_info",
+            "publisher": "owner_only",
+            "hop_limit": "hop_count",
+            "skip_hop": "skip_hop",
+            "valid_algo": "valid_algo",
+        },
+        # The runner refuses rsa-sha256: ccninfo loads the requester's key
+        # into libcefore's process-wide validation state, which one process
+        # serving every host cannot share. crc32c reads a constant table.
+        {"valid_algo": (None, "crc32c"), "port_num": _UNSET},
+    ),
 }
 
-# Request fields the runner deserializes as i64 (ferrocef PutWire/GetWire).
+# Content event types the runner implements: every one CeforeEmu schedules.
+NATIVE_OP_TYPES = frozenset(_WIRE)
+
+# pub/sub events keep their CLI options under pub_opts/sub_opts (the config
+# schema's layout); get, put and ccninfo keep them on the event itself.
+_OPTIONS_KEY = {"pubsub_pub": "pub_opts", "pubsub_sub": "sub_opts"}
+
+# Request fields the runner deserializes as i64 (ferrocef's *Wire structs).
 # serde rejects any JSON float there, even an integral one, and json.dumps
 # writes Python's 3000.0 as a float; YAML gives 3000.0 for "3000.0", and the
-# validator accepts any number >= 1 for put's expiry/cache_time.
-_INTEGER_FIELDS = ("chunk", "pipeline", "block_size", "expiry", "cache_time")
+# validator accepts any number for expiry, cache_time and lifetime.
+_INTEGER_FIELDS = frozenset(
+    {
+        "chunk",
+        "pipeline",
+        "block_size",
+        "expiry",
+        "cache_time",
+        "lifetime",
+        "retry_limit",
+        "hop_limit",
+        "skip_hop",
+    }
+)
 
 # cefnetd 0.12.0 accepts at most 64 app faces per host; about 200 concurrent
-# gets to one host measured ~95 "Connection reset" (2026-12-08). 32 keeps a
-# wide margin for the faces the CLI path still opens on the same host
-# (cefsubfile/cefpubfile/ccninfo events, monitoring's cefstatus polls).
+# gets to one host measured ~95 "Connection reset" (2026-12-08). Every native
+# op holds one face, so one slot, until its result: a get or put for its
+# transfer, a pub until Trigger Data or its deadline, a sub until its
+# deadline, a ccninfo for its reply window (~5 s). 32 keeps a wide margin for
+# the faces the CLI path still opens on the same host (ops that fall back to
+# it, monitoring's cefstatus and ccninfo polls).
 MAX_IN_FLIGHT_PER_HOST = 32
 
-# Time budget the runner enforces per op (deadline_ms), counted from when it
-# reads the request. The CLI path set no Python-side bound and let cefgetfile
-# give up on its own; the runner requires a positive budget, and 60 s covers
-# CeforeEmu's small put files at the slowest configured rates.
+# Time budget the runner enforces per get/put (deadline_ms), counted from
+# when it reads the request. The CLI path set no Python-side bound and let
+# cefgetfile give up on its own; the runner requires a positive budget, and
+# 60 s covers CeforeEmu's small put files at the slowest configured rates.
+# pub, sub and ccninfo take the deadlines their CLI runs get (content_ops).
 NATIVE_OP_DEADLINE_MS = 60_000
 
 # Extra time after an op's deadline_ms before Python stops waiting for its
@@ -91,18 +181,23 @@ LOG_PREFIX = "[ceforeemu-runner]"
 class NativeOutcome:
     """What became of one op: the runner's result, or why none came.
 
-    ``exit_code`` stands in for the CLI exit status so the Verdict rules read
-    the same way for both paths: 0 for ``ok: true``, 1 for a result with
-    ``ok: false``, ``-SIGTERM`` when the op was cancelled (exactly what a CLI
-    op terminated by cancel_event reports), and ``None`` when no result and no
-    cancellation explains the end (runner crash, lost line): there is no exit
-    status to report, and ``None`` never counts as success.
+    ``exit_code`` stands in for the CLI exit status of a get or put so the
+    Verdict rules read the same way for both paths: 0 for ``ok: true``, 1 for
+    a result with ``ok: false``, ``-SIGTERM`` when the op was cancelled
+    (exactly what a CLI op terminated by cancel_event reports), and ``None``
+    when no result and no cancellation explains the end (runner crash, lost
+    line): there is no exit status to report, and ``None`` never counts as
+    success. cli_result() maps every op type, pub/sub/ccninfo included.
     """
 
     ok: bool
     exit_code: int | None
     # The runner's own result line, or a one-line reason no result came.
     detail: str
+    # The result line parsed, or None when no result came.
+    result: dict[str, Any] | None = None
+    # True when cancel() ended the op before its result.
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,13 +226,20 @@ class NativeOp:
         return self.request["deadline_ms"] / 1000.0
 
 
+def event_options(op_type: str, event: dict) -> dict:
+    """Return the dict that holds the event's CLI options."""
+    key = _OPTIONS_KEY.get(op_type)
+    return event if key is None else (event.get(key) or {})
+
+
 def cli_only_options(op_type: str, event: dict) -> list[str]:
-    """Return the event's options that only the CLI path can honor: flags
-    the runner has no field for."""
+    """Return the event's options that only the CLI path can honor: a flag
+    the runner has no field for, or a value of one it refuses."""
+    options = event_options(op_type, event)
     return [
         key
-        for key in _CLI_ONLY_OPTIONS.get(op_type, ())
-        if event.get(key) not in (None, False)
+        for key, honored in _WIRE[op_type].honored.items()
+        if options.get(key) not in honored
     ]
 
 
@@ -155,10 +257,11 @@ def _wire_value(key: str, value: Any) -> Any:
 
     The CLI path passes every option as str(value), and the Cefore tools read
     whole-number flags with atoi, so "3000.0" means 3000 and "10.5" means 10
-    there. The runner refuses a float in these fields, so the client sends
-    that integer. 2026-12-17 fix: a fractional put expiry/cache_time used to
-    stay on the CLI path, on the belief that the runner could not mean the
-    same thing; cefputfile truncates it too, so both paths now send 10.
+    there (cefpubfile's -l "3.5" is 3 s). The runner refuses a float in these
+    fields, so the client sends that integer. 2026-12-17 fix: a fractional
+    put expiry/cache_time used to stay on the CLI path, on the belief that the
+    runner could not mean the same thing; cefputfile truncates it too, so
+    both paths now send 10.
     """
     if key in _INTEGER_FIELDS and isinstance(value, float):
         return _atoi(value)
@@ -171,47 +274,39 @@ def build_request(
     *,
     op_id: str,
     conf_dir: str,
-    out_file: str | None = None,
+    deadline_ms: int,
+    **required: str,
 ) -> dict[str, Any]:
-    """Build one wire request for a get/put event.
+    """Build one wire request for a content event.
 
-    Optional fields are omitted when the event leaves them unset, so the
-    runner applies cefgetfile/cefputfile's own defaults, as the CLI path does
-    by omitting the flag. A put event must already carry its file and the
-    lifetimes CeforeEmu sets itself (content_ops.with_put_defaults), so the
-    two paths share one source for those defaults.
+    ``required`` holds the op's paths, resolved by the caller: ``out_file``
+    (get), ``file`` (put, pub) or ``out_dir`` (sub). Optional fields are
+    omitted when the event leaves them unset, so the runner applies the CLI
+    tool's own defaults, as the CLI path does by omitting the flag. A put
+    event must already carry the lifetimes CeforeEmu sets itself
+    (content_ops.with_put_defaults), so the two paths share one source for
+    those defaults.
     """
-    host = int(event["host"])
+    wire = _WIRE.get(op_type)
+    if wire is None:
+        raise ValueError(f"ceforeemu-runner does not run {op_type!r} ops")
+    if sorted(required) != sorted(wire.required) or None in required.values():
+        raise ValueError(f"a {op_type} request needs exactly {list(wire.required)}")
     request: dict[str, Any] = {
         "id": op_id,
-        "op": op_type,
-        "node": f"h{host}",
+        "op": wire.op,
+        "node": f"h{int(event['host'])}",
         "conf_dir": conf_dir,
         "uri": event["uri"],
-        "deadline_ms": NATIVE_OP_DEADLINE_MS,
+        "deadline_ms": deadline_ms,
+        **required,
     }
-    if op_type == "get":
-        if out_file is None:
-            raise ValueError("a get request needs out_file")
-        request["out_file"] = out_file
-        optional = {"chunk": event.get("chunk"), "pipeline": event.get("pipeline")}
-    elif op_type == "put":
-        # Relative put files resolve against CeforeEmu's cwd, the same cwd a
-        # Mininet host's cefputfile runs in; the runner's cwd could differ.
-        request["file"] = os.path.abspath(event["file"])
-        optional = {
-            "rate": event.get("rate"),
-            "block_size": event.get("block_size"),
-            "expiry": event.get("expiry"),
-            "cache_time": event.get("cache_time"),
-        }
-    else:
-        raise ValueError(f"ceforeemu-runner does not run {op_type!r} ops")
+    options = event_options(op_type, event)
     request.update(
         {
-            key: _wire_value(key, value)
-            for key, value in optional.items()
-            if value is not None
+            field: _wire_value(field, options[key])
+            for field, key in wire.optional.items()
+            if options.get(key) is not None
         }
     )
     return request
@@ -220,7 +315,7 @@ def build_request(
 def outcome_from_result(result: dict[str, Any], line: str) -> NativeOutcome:
     """Map one runner result onto an outcome, keeping its line verbatim."""
     ok = result.get("ok") is True
-    return NativeOutcome(ok=ok, exit_code=0 if ok else 1, detail=line)
+    return NativeOutcome(ok=ok, exit_code=0 if ok else 1, detail=line, result=result)
 
 
 def cancelled_outcome(reason: str) -> NativeOutcome:
@@ -230,7 +325,10 @@ def cancelled_outcome(reason: str) -> NativeOutcome:
     cancel_event reports, so both paths' records read the same.
     """
     return NativeOutcome(
-        ok=False, exit_code=-signal.SIGTERM, detail=f"{LOG_PREFIX} cancelled: {reason}"
+        ok=False,
+        exit_code=-signal.SIGTERM,
+        detail=f"{LOG_PREFIX} cancelled: {reason}",
+        cancelled=True,
     )
 
 
@@ -245,8 +343,43 @@ def lost_outcome(reason: str) -> NativeOutcome:
     )
 
 
+def cli_result(op_type: str, outcome: NativeOutcome) -> CommandResult:
+    """Return the CommandResult the CLI path would have judged for this op.
+
+    Records reuse the CLI path's verdict functions unchanged, so each outcome
+    becomes what the matching Cefore tool run would have reported:
+
+    * cancelled: -SIGTERM with ``cancelled``, as a CLI op killed by
+      cancel_event; no result at all: returncode None.
+    * sub: cefsubfile never exits on its own once connected; CeforeEmu
+      SIGTERMs it at its deadline. The runner's sub likewise runs until its
+      deadline (or until its face breaks, where cefsubfile would loop on
+      until killed), so its result reads as -SIGTERM with ``timed_out``, and
+      detect_sub_success judges it from the session files, not from ``ok``:
+      a partial file the deadline cut off counts there, as it does for
+      cefsubfile. A sub whose face never opened (``started_at_ms`` null: no
+      cefnetd, a bad out_dir) reads as 1, cefsubfile's exit on those.
+    * ccninfo: 0. ccninfo exits 0 on a timeout, a bad cefnetd.conf or a
+      failed connect alike; whether a reply came is read from its stdout.
+    * get, put, pub: ``exit_code``. A pub that spent its retry_limit is
+      ``ok``, as cefpubfile exits 0 then.
+    """
+    if outcome.cancelled:
+        return CommandResult(returncode=-signal.SIGTERM, cancelled=True)
+    result = outcome.result
+    if result is None:
+        return CommandResult(returncode=None)
+    if op_type == "pubsub_sub":
+        if result.get("started_at_ms") is None:
+            return CommandResult(returncode=1)
+        return CommandResult(returncode=-signal.SIGTERM, timed_out=True)
+    if op_type == "ccninfo":
+        return CommandResult(returncode=0)
+    return CommandResult(returncode=outcome.exit_code)
+
+
 def op_log_text(op_type: str, outcome: NativeOutcome) -> str:
-    """Text for the op's log file, where the CLI path keeps cefgetfile output.
+    """Text for the op's log file, where the CLI path keeps the tool's output.
 
     The runner's result line is the evidence. A get the runner reports ok
     also gets cefgetfile's completion line: ``ok`` means every chunk arrived
@@ -254,17 +387,31 @@ def op_log_text(op_type: str, outcome: NativeOutcome) -> str:
     with COMPLETED_MARKER. Writing it lets both judges, detect_get_success
     and the log-only ``ceforeemu-log`` pipeline, read a runner get the way
     they read a cefgetfile run, with the prefix saying who wrote the line.
-    A failed get gets no marker, so both judges see it as failed.
+    A failed get gets no marker, so both judges see it as failed. A pub the
+    runner reports ``delivered`` gets cefpubfile's PUB_DELIVERED_MARKER for
+    the same reason: cefpubfile prints it when Trigger Data ends the
+    publication, and ``ceforeemu-log`` judges a pub by it.
 
     A put gets no marker. ``ceforeemu-log`` counts a put as published only
     when it finds a ``[cefputfile] <field> = <value>`` line, and only
     cefputfile writes those; a runner line under that prefix would claim
     cefputfile wrote it. So ``ceforeemu-log`` reads every runner put as
     failed (README notes this); results.json judges puts by exit_code.
+
+    A ccninfo log holds the runner's ``stdout`` alone: what ccninfo would
+    have printed, which detect_ccninfo_success parses as it parses a ccninfo
+    log. The result line would repeat the replies inside one JSON line.
+    Without a result it holds why none came, which parses as no reply.
     """
+    result = outcome.result
+    if op_type == "ccninfo" and result is not None:
+        return result.get("stdout") or ""
     text = outcome.detail + "\n"
     if op_type == "get" and outcome.ok:
         text += f"{LOG_PREFIX} {COMPLETED_MARKER}\n"
+    delivered = result is not None and result.get("delivered") is True
+    if op_type == "pubsub_pub" and delivered:
+        text += f"{LOG_PREFIX} {PUB_DELIVERED_MARKER}\n"
     return text
 
 
@@ -306,7 +453,7 @@ class _Ledger:
 
 
 class NativeRunnerClient:
-    """Feed get/put ops to one ``ceforeemu-runner`` process and collect results.
+    """Feed content ops to one ``ceforeemu-runner`` process and collect results.
 
     Ops are sent as soon as they are submitted, up to ``max_in_flight_per_host``
     per host; the rest wait in a per-host FIFO and are sent, in submission
