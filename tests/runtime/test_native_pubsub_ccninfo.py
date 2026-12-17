@@ -681,6 +681,58 @@ def test_a_second_sub_of_one_out_dir_starts_once_the_first_is_recorded(
     ]
 
 
+class _StuckGet(_CliNetwork):
+    """A _CliNetwork whose cefgetfile runs until it is cancelled."""
+
+    def run(self, node, argv, *, cancel_event=None, **kwargs):
+        if "cefgetfile" in argv:
+            cancel_event.wait()
+            return CommandResult(returncode=-15, cancelled=True)
+        return super().run(node, argv, cancel_event=cancel_event, **kwargs)
+
+
+def _sub_then_stuck_pub(runner):
+    """A cefsubfile, then a get that never ends and the sub's pub behind it
+    on host 2, then a wait_all that gives up before the pub starts."""
+    runner.start()
+    # A CLI-only option keeps the sub a cefsubfile on either path.
+    sub_opts = {"wait": 0.1, "td_valid_algo": "crc32c"}
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": sub_opts})
+    time.sleep(0.3)
+    runner.submit("get", {"host": 2, "uri": "ccnx:/other"})
+    runner.submit("pubsub_pub", {"host": 2, "uri": URI})
+    completed = runner.wait_all(timeout=1.0)
+    runner.stop()
+    return completed
+
+
+@pytest.mark.xfail(strict=True, reason="a dropped native pub keeps the subs it claimed")
+def test_a_pub_dropped_unsent_leaves_its_subs_to_be_ended_and_recorded(
+    tmp_path, runner_bin, monkeypatch
+):
+    # On the CLI worker a pub still queued when wait_all gives up never ran
+    # and claimed nothing, so its sub is left over, killed and recorded. A
+    # native pub still queued behind its host's cap is dropped unsent alike.
+    monkeypatch.setenv("FAKE_RUNNER_MODE", "hang")
+    monkeypatch.setattr(
+        content_ops,
+        "NativeRunnerClient",
+        functools.partial(NativeRunnerClient, max_in_flight_per_host=1),
+    )
+    fake = _CliNetwork()
+    native, sink = _runner(tmp_path / "native", runner_bin, fake=fake)
+    assert _sub_then_stuck_pub(native) is False
+    cli, cli_sink = _runner(tmp_path / "cli", fake=_StuckGet())
+    assert _sub_then_stuck_pub(cli) is False
+
+    records = sink.of_type("sub")
+    assert [_judged(r) for r in records] == [
+        _judged(r) for r in cli_sink.of_type("sub")
+    ]
+    assert [(r["success"], r["exit_code"]) for r in records] == [(False, -15)]
+    assert [handle.argv[0] for handle in fake.waits] == ["cefsubfile"]
+
+
 def test_two_subs_of_one_out_dir_no_pub_claimed_both_end_at_wait_all(
     tmp_path, runner_bin, monkeypatch
 ):
