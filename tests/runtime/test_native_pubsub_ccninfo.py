@@ -9,6 +9,7 @@ FakeCommandRunner run that ends the way the matching Cefore tool would.
 import functools
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -599,6 +600,42 @@ def test_pubs_claim_the_pending_subs_of_their_uri_on_either_path(
     (native_sub,) = [r for r in requests if r["op"] == "sub"]
     assert [r["target"] for r in requests if r["op"] == "end"] == [native_sub["id"]]
     assert [r["deadline_ms"] for r in requests if r["op"] == "pub"][1] == 35000
+
+
+def test_a_pub_planned_while_a_sub_is_being_sent_still_claims_it(
+    tmp_path, runner_bin, requests_file, monkeypatch
+):
+    # A pub's grace ends on a timer thread, so it can be planned while the
+    # scheduler is still sending a sub of its URI. The runner has that sub
+    # already, as a cefsubfile has started before a CLI pub looks for it,
+    # so the pub must claim it: its deadline then counts the sub's wait
+    # (max(0.5 s, 3 s) + 5 s) instead of 30 s + 5 s for no sub at all.
+    runner, _ = _runner(tmp_path, runner_bin)
+    runner.start()
+    send = NativeRunnerClient.submit
+    pubs = []
+
+    def submit(client, op):
+        send(client, op)
+        if op.request["op"] == "sub":
+            pub = threading.Thread(
+                target=runner.submit, args=("pubsub_pub", {"host": 2, "uri": URI})
+            )
+            pub.start()
+            pub.join(0.3)
+            pubs.append(pub)
+
+    monkeypatch.setattr(NativeRunnerClient, "submit", submit)
+    runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.5}})
+    for pub in pubs:
+        pub.join(5)
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+
+    requests = _requests(requests_file)
+    (pub,) = [r for r in requests if r["op"] == "pub"]
+    assert pub["deadline_ms"] == 8000
+    assert [r["op"] for r in requests] == ["sub", "pub", "end"]
 
 
 @pytest.mark.parametrize("mode", ["ok", "fail"])

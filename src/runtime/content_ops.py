@@ -89,7 +89,8 @@ class _NativePlan:
     exclusive: str | None = None
     # See NativeOp.slot.
     slot: bool = True
-    # Called with the op's id once it has been submitted.
+    # Called with the op's id right after its submit, with
+    # _pending_subs_lock held across both (see _submit_native).
     then: Callable[[str], None] | None = None
 
 
@@ -478,18 +479,25 @@ class ContentOperationRunner:
         info(
             f"[content_runner] {op_type} h{host} uri={uri} -> ceforeemu-runner {op_id}\n"
         )
-        self._native.submit(
-            NativeOp(
-                op_id=op_id,
-                host=host,
-                request=request,
-                on_outcome=record,
-                on_send=mark_sent,
-                exclusive=plan.exclusive,
-                slot=plan.slot,
-            )
+        op = NativeOp(
+            op_id=op_id,
+            host=host,
+            request=request,
+            on_outcome=record,
+            on_send=mark_sent,
+            exclusive=plan.exclusive,
+            slot=plan.slot,
         )
-        if plan.then is not None:
+        if plan.then is None:
+            self._native.submit(op)
+            return
+        # 2026-12-17 fix: a pub planned on its grace timer's thread between
+        # a sub's submit and its parking missed a sub the runner already had,
+        # where a CLI pub always finds a started cefsubfile. One critical
+        # section closes that gap. Nothing the submit calls back into takes
+        # this lock (a sub that fails at once only writes its record).
+        with self._pending_subs_lock:
+            self._native.submit(op)
             plan.then(op_id)
 
     def _native_get(self, event, host, uri, log_path):
@@ -548,10 +556,10 @@ class ContentOperationRunner:
         def park(op_id):
             # After the submit, so an end never precedes the request; the
             # CLI path likewise parks cefsubfile only once it has started.
-            with self._pending_subs_lock:
-                self._pending_subs.setdefault(uri, []).append(
-                    {"op": event, "op_id": op_id, "deadline": deadline}
-                )
+            # _submit_native holds _pending_subs_lock across both.
+            self._pending_subs.setdefault(uri, []).append(
+                {"op": event, "op_id": op_id, "deadline": deadline}
+            )
 
         def record(outcome, down_hosts):
             item = {
