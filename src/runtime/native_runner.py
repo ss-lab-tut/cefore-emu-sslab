@@ -13,7 +13,8 @@ Wire contract (ferrocef README, "M1: ceforeemu-runner"):
 
 * stdin, one request per line: ``{id, op, node, conf_dir, uri, deadline_ms}``
   plus the op's own fields (_WIRE below). Unknown fields are rejected, not
-  ignored.
+  ignored. ``{id, op: "end", target}`` ends the sub ``target`` in flight as
+  its deadline would; the runner answers that line itself.
 * stdout, one result per line, in completion order: ``{id, op, node, uri, ok,
   received_at_ms, started_at_ms, finished_at_ms, chunks, bytes, error}``, plus
   ``delivered`` and ``rnp`` (pub), ``sessions`` (sub) or ``replies`` and
@@ -219,6 +220,10 @@ class NativeOp:
     # to the runner: the moment the op starts, as a CLI op starts when its
     # process spawns. Must be quick and must not call back into the client.
     on_send: Callable[[], None] | None = None
+    # False: sent the moment it is submitted and never counted against its
+    # host's in-flight cap. Such an op must have no exclusive key, since
+    # nothing would hold it back for one.
+    slot: bool = True
 
     @property
     def deadline_s(self) -> float:
@@ -454,6 +459,9 @@ class _Ledger:
     queued: dict[int, deque[NativeOp]] = field(default_factory=dict)
     busy: set[str] = field(default_factory=set)
     outstanding: int = 0
+    # Ids of end lines sent and not yet answered, so their answers are not
+    # taken for results of unknown ops.
+    ends: set[str] = field(default_factory=set)
 
 
 class NativeRunnerClient:
@@ -526,19 +534,43 @@ class NativeRunnerClient:
             else:
                 dead = False
                 self._ledger.outstanding += 1
-                self._ledger.queued.setdefault(op.host, deque()).append(op)
-                self._pump_locked(op.host)
+                if op.slot:
+                    self._ledger.queued.setdefault(op.host, deque()).append(op)
+                    self._pump_locked(op.host)
+                else:
+                    self._send_locked(op)
         if dead:
             # The runner already exited on its own: record the failure now
             # instead of queuing an op nothing will ever answer.
             info(f"[native_runner] {op.op_id} failed: runner is not running\n")
             op.on_outcome(lost_outcome("runner is not running"))
 
-    def wait(self, deadline: float | None) -> bool:
-        """Block until every submitted op is recorded or ``deadline``
-        (time.monotonic()) passes. Return True when nothing is outstanding."""
+    def end(self, op_id: str) -> None:
+        """Ask the runner to end the sub ``op_id`` now, as its deadline would.
+
+        Its result records it as usual. Nothing is sent for an op that is not
+        awaiting its result (never sent, already answered, or the runner is
+        gone or cancelled); the runner refuses an end for anything but a sub.
+        """
         with self._cond:
-            while self._ledger.outstanding:
+            if self._state is not _State.RUNNING or op_id not in self._ledger.in_flight:
+                return
+            end_id = f"{op_id}/end"
+            self._ledger.ends.add(end_id)
+            line = {"id": end_id, "op": "end", "target": op_id}
+            self._enqueue_line(
+                (json.dumps(line, separators=(",", ":")) + "\n").encode()
+            )
+
+    def wait(
+        self, deadline: float | None, besides: frozenset[str] = frozenset()
+    ) -> bool:
+        """Block until every submitted op but those in ``besides`` still
+        awaiting their results is recorded, or ``deadline`` (time.monotonic())
+        passes. Return True when nothing else is outstanding."""
+        ledger = self._ledger
+        with self._cond:
+            while ledger.outstanding > len(besides & ledger.in_flight.keys()):
                 if deadline is None:
                     self._cond.wait()
                     continue
@@ -624,9 +656,10 @@ class NativeRunnerClient:
         ledger.in_flight[op.op_id] = _InFlight(op, time.monotonic())
         if op.exclusive is not None:
             ledger.busy.add(op.exclusive)
-        ledger.in_flight_per_host[op.host] = (
-            ledger.in_flight_per_host.get(op.host, 0) + 1
-        )
+        if op.slot:
+            ledger.in_flight_per_host[op.host] = (
+                ledger.in_flight_per_host.get(op.host, 0) + 1
+            )
         line = json.dumps(op.request, separators=(",", ":")) + "\n"
         self._enqueue_line(line.encode())
         if op.on_send is not None:
@@ -737,9 +770,21 @@ class NativeRunnerClient:
             info(f"[native_runner] bad result line ({exc}): {line[:200]!r}\n")
             return
         with self._cond:
-            entry = self._ledger.in_flight.pop(op_id, None)
+            if op_id in self._ledger.ends:
+                self._ledger.ends.discard(op_id)
+                entry = None
+            else:
+                entry = self._ledger.in_flight.pop(op_id, None)
+                if entry is None:
+                    info(
+                        f"[native_runner] result for unknown op id {op_id!r} ignored\n"
+                    )
+                    return
         if entry is None:
-            info(f"[native_runner] result for unknown op id {op_id!r} ignored\n")
+            # The answer to an end line. A refusal only means the sub ended
+            # on its own first; its result records it either way.
+            if result.get("ok") is not True:
+                info(f"[native_runner] {op_id}: {result.get('error')}\n")
             return
         if result.get("ok") is not True:
             info(f"[native_runner] {op_id} failed: {result.get('error')}\n")
@@ -750,7 +795,8 @@ class NativeRunnerClient:
         """Free a sent op's host slot and exclusive key, then send what they
         unblock (lock held)."""
         ledger = self._ledger
-        ledger.in_flight_per_host[op.host] -= 1
+        if op.slot:
+            ledger.in_flight_per_host[op.host] -= 1
         if op.exclusive is not None:
             ledger.busy.discard(op.exclusive)
         self._pump_locked(op.host)

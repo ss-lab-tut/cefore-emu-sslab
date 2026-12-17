@@ -452,6 +452,58 @@ def test_down_hosts_are_taken_when_the_op_is_sent(tmp_path, runner_bin, monkeypa
     assert [r["down_hosts"] for r in sink.of_type("get")] == [[], [3]]
 
 
+def _sub_op(outcomes, op_id, host, tmp_path):
+    """A sub that would listen for a minute unless an end line ends it."""
+    out_dir = tmp_path / f"sub-{op_id}"
+    out_dir.mkdir()
+    request = build_request(
+        "pubsub_sub",
+        {"host": host, "uri": URI},
+        op_id=op_id,
+        conf_dir=f"/nonexistent/h{host}",
+        deadline_ms=60_000,
+        out_dir=str(out_dir),
+    )
+    return NativeOp(
+        op_id=op_id,
+        host=host,
+        request=request,
+        on_outcome=lambda outcome: outcomes.items.append((op_id, outcome)),
+        slot=False,
+    )
+
+
+def test_an_end_line_ends_a_sub_and_is_answered_apart_from_results(
+    tmp_path, runner_bin, requests_file, monkeypatch
+):
+    # A listening sub must not hold wait() up when the caller says it ends
+    # it later; end() then ends it well before its deadline, its answer is
+    # not mistaken for a result, and an end for an op no longer in flight
+    # sends nothing.
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    logged = []
+    monkeypatch.setattr(native_runner, "info", logged.append)
+    client.submit(_sub_op(outcomes, "s1", 1, tmp_path))
+    assert client.wait(time.monotonic() + 5, besides=frozenset({"s1"})) is True
+    assert client.wait(time.monotonic() + 0.3) is False
+
+    started = time.monotonic()
+    client.end("s1")
+    assert client.wait(time.monotonic() + 10) is True
+    assert time.monotonic() - started < 10
+    client.end("s1")
+    client.close()
+
+    [(op_id, outcome)] = outcomes.items
+    assert (op_id, outcome.ok, outcome.result["error"]) == ("s1", True, None)
+    assert [r for r in _requests(requests_file) if r["op"] == "end"] == [
+        {"id": "s1/end", "op": "end", "target": "s1"}
+    ]
+    assert logged == []
+
+
 # ---------------------------------------------------------------------------
 # deadline, cancel, crash, lost lines
 # ---------------------------------------------------------------------------
