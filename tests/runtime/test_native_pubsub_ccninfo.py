@@ -846,3 +846,30 @@ def test_a_sub_takes_no_slot_of_its_hosts_cap(
     )
     order = [" ".join(line.split()[:2]) for line in journal.read_text().splitlines()]
     assert order == ["recv event-1", "recv event-2", "done event-2", "done event-1"]
+
+
+def test_a_sub_submitted_after_the_runner_died_is_recorded_without_deadlock(
+    tmp_path, runner_bin, monkeypatch
+):
+    """A sub sent to a runner that already exited is recorded inside its own
+    submit, while that submit still holds the pending-subs lock; the record
+    then looks for the next waiting sub under the same lock."""
+    monkeypatch.setenv("FAKE_RUNNER_MODE", "crash")
+    monkeypatch.setenv("FAKE_RUNNER_CRASH_AFTER", "1")
+    runner, sink = _runner(tmp_path, runner_bin)
+    runner.start()
+    runner.submit("get", {"host": 1, "uri": "ccnx:/x"})
+    give_up = time.monotonic() + 5
+    while not sink.of_type("get") and time.monotonic() < give_up:
+        time.sleep(0.01)
+    done = threading.Event()
+
+    def submit_sub():
+        runner.submit("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.1}})
+        done.set()
+
+    threading.Thread(target=submit_sub, daemon=True).start()
+    assert done.wait(5), "submit of a sub to a dead runner deadlocked"
+    assert runner.wait_all(timeout=5) is True
+    runner.stop()
+    assert [(r["success"], r["exit_code"]) for r in sink.of_type("sub")] == [(False, None)]
