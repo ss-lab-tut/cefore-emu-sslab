@@ -361,8 +361,10 @@ def cli_result(op_type: str, outcome: NativeOutcome) -> CommandResult:
       cefnetd, a bad out_dir) reads as 1, cefsubfile's exit on those.
     * ccninfo: 0. ccninfo exits 0 on a timeout, a bad cefnetd.conf or a
       failed connect alike; whether a reply came is read from its stdout.
-    * get, put, pub: ``exit_code``. A pub that spent its retry_limit is
-      ``ok``, as cefpubfile exits 0 then.
+    * pub at its deadline (``error`` "deadline"): -SIGTERM with
+      ``timed_out``, as CeforeEmu kills a cefpubfile still running then.
+    * get, put, other pubs: ``exit_code``. A pub that spent its retry_limit
+      is ``ok``, as cefpubfile exits 0 then.
     """
     if outcome.cancelled:
         return CommandResult(returncode=-signal.SIGTERM, cancelled=True)
@@ -375,6 +377,8 @@ def cli_result(op_type: str, outcome: NativeOutcome) -> CommandResult:
         return CommandResult(returncode=-signal.SIGTERM, timed_out=True)
     if op_type == "ccninfo":
         return CommandResult(returncode=0)
+    if op_type == "pubsub_pub" and result.get("error") == "deadline":
+        return CommandResult(returncode=-signal.SIGTERM, timed_out=True)
     return CommandResult(returncode=outcome.exit_code)
 
 

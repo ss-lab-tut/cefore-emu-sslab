@@ -403,28 +403,41 @@ def test_sub_records_match_the_cefsubfile_runs_they_stand_for(
 
 
 @pytest.mark.parametrize(
-    "mode, delivered, exit_code, success, log_judged",
+    "mode, delivered, error, exit_code, timed_out, success, log_judged",
     [
         # Trigger Data ended the publication.
-        ("ok", "1", 0, True, True),
+        ("ok", "1", None, 0, False, True, True),
         # retry_limit ran out: cefpubfile exits 0, and prints no marker.
-        ("ok", "0", 0, True, None),
+        ("ok", "0", None, 0, False, True, None),
         # An unreadable file or a lost face: cefpubfile exits 1.
-        ("fail", "1", 1, False, None),
+        ("fail", "1", "read file: fake failure", 1, False, False, None),
+        # No Trigger Data before the deadline: CeforeEmu kills cefpubfile.
+        ("fail", "1", "deadline", -15, True, False, None),
     ],
 )
 def test_pub_records_match_the_cefpubfile_runs_they_stand_for(
-    tmp_path, runner_bin, monkeypatch, mode, delivered, exit_code, success, log_judged
+    tmp_path,
+    runner_bin,
+    monkeypatch,
+    mode,
+    delivered,
+    error,
+    exit_code,
+    timed_out,
+    success,
+    log_judged,
 ):
     monkeypatch.setenv("FAKE_RUNNER_MODE", mode)
     monkeypatch.setenv("FAKE_RUNNER_PUB_DELIVERED", delivered)
+    if error is not None:
+        monkeypatch.setenv("FAKE_RUNNER_ERROR", error)
     event = {"host": 2, "uri": URI, "pub_opts": {"retry_limit": 1}}
     runner, sink = _runner(tmp_path / "native", runner_bin)
     assert _run(runner, ("pubsub_pub", event)) is True
     (record,) = sink.of_type("pub")
 
     fake = FakeCommandRunner()
-    fake.script_wait(returncode=exit_code)
+    fake.script_wait(returncode=exit_code, timed_out=timed_out)
     cli, cli_sink = _runner(tmp_path / "cli", fake=fake)
     assert _run(cli, ("pubsub_pub", event)) is True
     (reference,) = cli_sink.of_type("pub")

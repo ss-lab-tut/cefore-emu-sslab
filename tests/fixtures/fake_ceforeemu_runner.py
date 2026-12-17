@@ -17,6 +17,7 @@ FAKE_RUNNER_SUB      ok (default): a sub writes one complete session file
                      completes; empty: it writes nothing. A sub then waits out
                      its deadline_ms, as the runner's does. In fail mode its
                      face never opens (started_at_ms null, no file)
+FAKE_RUNNER_ERROR    the error a failed op reports (default "fake failure")
 FAKE_RUNNER_CCNINFO_STDOUT  file whose text a ccninfo prints as its stdout
                      (default: one NO_ERROR reply from h2); fail mode prints
                      the header line only
@@ -47,6 +48,7 @@ REQUESTS = os.environ.get("FAKE_RUNNER_REQUESTS")
 PUB_DELIVERED = os.environ.get("FAKE_RUNNER_PUB_DELIVERED", "1") != "0"
 SUB = os.environ.get("FAKE_RUNNER_SUB", "ok")
 CCNINFO_STDOUT = os.environ.get("FAKE_RUNNER_CCNINFO_STDOUT")
+ERROR = os.environ.get("FAKE_RUNNER_ERROR")
 
 # The wire fields ceforeemu-runner deserializes as i64; serde rejects a JSON
 # float there even when it is integral (3000.0).
@@ -162,7 +164,7 @@ def _finish(request, received_at_ms):
                     "finished_at_ms": now_ms,
                     "chunks": 1 if ok else 0,
                     "bytes": 7 if ok else 0,
-                    "error": None if ok else error or "fake failure",
+                    "error": None if ok else error or ERROR or "fake failure",
                     **extra,
                 }
             )
