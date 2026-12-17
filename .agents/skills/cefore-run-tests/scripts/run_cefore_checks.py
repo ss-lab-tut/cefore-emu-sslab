@@ -109,6 +109,13 @@ def parse_args() -> argparse.Namespace:
         help="run every smoke case on this ceforeemu-net binary instead of Mininet",
     )
     parser.add_argument(
+        "--native-content-runner",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="run the disaster cases' content events on this ceforeemu-runner binary",
+    )
+    parser.add_argument(
         "--tmpdir",
         type=Path,
         default=None,
@@ -996,12 +1003,16 @@ def run_single_smoke(
     timeout_seconds: int,
     tmp_dir: Path,
     ceforeemu_net: Path | None = None,
+    native_content_runner: Path | None = None,
 ) -> Path:
     """Run one smoke case (disaster or connect) and validate its output.
 
     With ``ceforeemu_net`` the case runs on that network backend, through
     the same ``--ceforeemu-net`` flag a user passes; validation is unchanged,
-    because the backend must not change what a run records.
+    because the backend must not change what a run records. With
+    ``native_content_runner`` the disaster cases send their content events to
+    that ceforeemu-runner (connect runs none), validated the same way for the
+    same reason.
     """
     case_output_dir = base_output_dir / case.name
     case_output_dir.mkdir(parents=True, exist_ok=True)
@@ -1059,6 +1070,11 @@ def run_single_smoke(
             "results.json",
             "--no-cli",
             *backend_args,
+            *(
+                ["--native-content-runner", str(native_content_runner)]
+                if native_content_runner is not None
+                else []
+            ),
         ]
         run_command(cmd, repo_root)
 
@@ -1106,6 +1122,7 @@ def run_smoke_phase(
     timeout_seconds: int,
     tmp_dir: Path,
     ceforeemu_net: Path | None = None,
+    native_content_runner: Path | None = None,
 ) -> list[Path]:
     """Run all selected smoke configs."""
     require_smoke_prereqs(repo_root)
@@ -1123,6 +1140,7 @@ def run_smoke_phase(
                 timeout_seconds=timeout_seconds,
                 tmp_dir=tmp_dir,
                 ceforeemu_net=ceforeemu_net,
+                native_content_runner=native_content_runner,
             )
         )
     return outputs
@@ -1165,6 +1183,11 @@ def main() -> int:
             timeout_seconds=args.timeout_seconds,
             tmp_dir=tmp_dir,
             ceforeemu_net=args.ceforeemu_net.resolve() if args.ceforeemu_net else None,
+            native_content_runner=(
+                args.native_content_runner.resolve()
+                if args.native_content_runner
+                else None
+            ),
         )
         print("[OK] smoke phase passed")
 
