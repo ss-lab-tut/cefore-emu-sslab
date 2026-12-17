@@ -659,9 +659,6 @@ def _sub_pub_resub(runner):
     return completed
 
 
-@pytest.mark.xfail(
-    strict=True, reason="the second sub empties the first's out_dir and is refused"
-)
 def test_a_second_sub_of_one_out_dir_starts_once_the_first_is_recorded(
     tmp_path, runner_bin, monkeypatch
 ):
@@ -680,6 +677,32 @@ def test_a_second_sub_of_one_out_dir_starts_once_the_first_is_recorded(
     ]
     assert [(r["success"], r["exit_code"]) for r in records] == [
         (True, -15),
+        (False, -15),
+    ]
+
+
+def test_two_subs_of_one_out_dir_no_pub_claimed_both_end_at_wait_all(
+    tmp_path, runner_bin, monkeypatch
+):
+    # With no pub the CLI worker starts both cefsubfiles at once and wait_all
+    # kills both. The runner takes the second only once the first is
+    # recorded, so wait_all ends the first and then the second.
+    monkeypatch.setenv("FAKE_RUNNER_SUB", "on_pub")
+    subs = [
+        ("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.2}}),
+        ("pubsub_sub", {"host": 0, "uri": URI, "sub_opts": {"wait": 0.1}}),
+    ]
+    native, sink = _runner(tmp_path / "native", runner_bin)
+    assert _run(native, *subs) is True
+    cli, cli_sink = _runner(tmp_path / "cli", fake=_CliNetwork())
+    assert _run(cli, *subs) is True
+
+    records = sink.of_type("sub")
+    assert [_judged(r) for r in records] == [
+        _judged(r) for r in cli_sink.of_type("sub")
+    ]
+    assert [(r["success"], r["exit_code"]) for r in records] == [
+        (False, -15),
         (False, -15),
     ]
 

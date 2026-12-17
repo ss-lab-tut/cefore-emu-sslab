@@ -1,9 +1,11 @@
 """Content operation runner for timed put/get/pubsub/ccninfo events."""
 
+import dataclasses
 import itertools
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -89,9 +91,8 @@ class _NativePlan:
     exclusive: str | None = None
     # See NativeOp.slot.
     slot: bool = True
-    # Called with the op's id right after its submit, with
-    # _pending_subs_lock held across both (see _submit_native).
-    then: Callable[[str], None] | None = None
+    # Sends the op in place of a plain submit (a sub: see _native_sub).
+    send: Callable[[NativeOp], None] | None = None
 
 
 class ContentOperationRunner:
@@ -106,7 +107,9 @@ class ContentOperationRunner:
         (cefsubfile never ends on its own) once its wait is over, and record
         results via the ResultsSink. Subs no pub claimed end at wait_all
         (once their wait is over) or stop. A native sub is pending the same
-        way and is ended at the same moments, with the runner's end line.
+        way and is ended at the same moments, with the runner's end line;
+        one whose out_dir an earlier native sub still writes starts only
+        once that sub is recorded (_native_sub).
 
     get events run cefgetfile and record results.
     put events run cefputfile and record a put Verdict row (exit code only).
@@ -152,7 +155,14 @@ class ContentOperationRunner:
 
         self._queue = queue.Queue()
         self._pending_subs = {}  # uri -> list of pending sub dicts
-        self._pending_subs_lock = threading.Lock()
+        # Re-entrant: a native sub sent to a runner that has already exited
+        # is recorded inside its own submit, and that record starts the next
+        # sub waiting for its out_dir, which takes this lock again.
+        self._pending_subs_lock = threading.RLock()
+        # out_dir -> native subs waiting for it, as (op id, start), oldest
+        # first. A key is present while a native sub there is unrecorded
+        # (see _native_sub). Guarded by _pending_subs_lock.
+        self._busy_out_dirs: dict[str, deque[tuple[str, Callable[[], None]]]] = {}
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
         self._thread = threading.Thread(
@@ -231,23 +241,37 @@ class ContentOperationRunner:
             ):
                 completed = False
         # No pub can claim a sub any more. The subs left over end once every
-        # other op is done, as the CLI path waits for its leftovers last.
-        with self._pending_subs_lock:
-            leftovers = [e for entries in self._pending_subs.values() for e in entries]
-            self._pending_subs.clear()
-        native_left = frozenset(e["op_id"] for e in leftovers if "op_id" in e)
-        if self._native is not None and not self._native.wait(deadline, native_left):
-            completed = False
-        if not self._wait_for_reapers(deadline):
-            completed = False
-        if not completed:
-            self._cancel_everything()
-
-        self._reap_subs(leftovers, cap=deadline)
+        # other op is done, as the CLI path waits for its leftovers last. A
+        # sub waiting for its out_dir (_native_sub) starts once the sub ahead
+        # of it is recorded and is then left over too, so this repeats until
+        # no sub waits.
+        reaped = False
+        while True:
+            with self._pending_subs_lock:
+                leftovers = [
+                    e for entries in self._pending_subs.values() for e in entries
+                ]
+                self._pending_subs.clear()
+                waiting = frozenset(
+                    op_id for subs in self._busy_out_dirs.values() for op_id, _ in subs
+                )
+            native_left = frozenset(e["op_id"] for e in leftovers if "op_id" in e)
+            if self._native is not None and not self._native.wait(
+                deadline, native_left | waiting
+            ):
+                completed = False
+            if not self._wait_for_reapers(deadline):
+                completed = False
+            if not completed:
+                self._cancel_everything()
+            self._reap_subs(leftovers, cap=deadline)
+            reaped = reaped or bool(leftovers)
+            if not waiting or not completed:
+                break
         if self._native is not None and not self._native.wait(deadline):
             completed = False
             self._cancel_everything()
-        if leftovers and deadline is not None and time.monotonic() >= deadline:
+        if reaped and deadline is not None and time.monotonic() >= deadline:
             completed = False
         return completed
 
@@ -290,9 +314,19 @@ class ContentOperationRunner:
 
         Set under the grace lock: a pub whose grace is over submits under
         that lock too, so once this returns no graced pub can still start.
+        A native sub still waiting for its out_dir never started, like an op
+        still queued on the CLI worker, so it is dropped the same way.
         """
         with self._grace_cond:
             self._cancel_event.set()
+        with self._pending_subs_lock:
+            dropped = sum(len(subs) for subs in self._busy_out_dirs.values())
+            for subs in self._busy_out_dirs.values():
+                subs.clear()
+        if dropped:
+            info(
+                f"[content_runner] cancel: dropped {dropped} subs waiting for out_dir\n"
+            )
 
     def _discard_queued_items(self):
         """Discard operations that have not started, maintaining queue accounting."""
@@ -488,17 +522,7 @@ class ContentOperationRunner:
             exclusive=plan.exclusive,
             slot=plan.slot,
         )
-        if plan.then is None:
-            self._native.submit(op)
-            return
-        # 2026-12-17 fix: a pub planned on its grace timer's thread between
-        # a sub's submit and its parking missed a sub the runner already had,
-        # where a CLI pub always finds a started cefsubfile. One critical
-        # section closes that gap. Nothing the submit calls back into takes
-        # this lock (a sub that fails at once only writes its record).
-        with self._pending_subs_lock:
-            self._native.submit(op)
-            plan.then(op_id)
+        (plan.send or self._native.submit)(op)
 
     def _native_get(self, event, host, uri, log_path):
         """Plan a get: the CLI path's out_file, held one get at a time."""
@@ -546,20 +570,60 @@ class ContentOperationRunner:
         wait_all would hold back every get behind it. cefnetd keeps 64 app
         faces, so more than ~30 subs listening on one host at once can leave
         a native get without a face where the CLI path's one worker would not.
+
+        Two subs of one URI on one host share one out_dir, and the runner
+        refuses a sub while another still writes its out_dir. So a sub that
+        finds an earlier native sub there unrecorded waits until that one is
+        recorded, then starts on an emptied directory, its wait counted from
+        then. The CLI worker starts it at that moment too when a pub claimed
+        the earlier sub, as that pub holds the worker until it has ended and
+        recorded it; with no such pub the CLI worker starts both at once.
         """
         wait_sec = self._sub_wait(event)
-        output_dir = self._sub_output_dir(host, uri)
-        # Taken just before the request is sent (subs never queue), as the
-        # CLI path stamps cefsubfile's start.
-        deadline = time.monotonic() + wait_sec
+        output_dir = self._sub_dir_path(host, uri)
+        out_dir = str(output_dir.resolve())
 
-        def park(op_id):
+        def start(op):
+            # _pending_subs_lock is held, and out_dir is this sub's.
+            try:
+                self._sub_output_dir(host, uri)
+            except OSError as exc:
+                # Never sent, it never records: out_dir goes to the next sub.
+                info(f"[content_runner] pubsub_sub h{host} uri={uri}: {exc!r}\n")
+                self._start_next_sub(out_dir)
+                return
+            # Taken just before the request is sent, as the CLI path stamps
+            # cefsubfile's start.
+            deadline = time.monotonic() + wait_sec
+            # 2026-12-17 fix: a pub planned on its grace timer's thread
+            # between a sub's submit and its parking missed a sub the runner
+            # already had, where a CLI pub always finds a started cefsubfile.
+            # Submitting and parking under one lock closes that gap.
+            self._native.submit(op)
             # After the submit, so an end never precedes the request; the
             # CLI path likewise parks cefsubfile only once it has started.
-            # _submit_native holds _pending_subs_lock across both.
             self._pending_subs.setdefault(uri, []).append(
-                {"op": event, "op_id": op_id, "deadline": deadline}
+                {"op": event, "op_id": op.op_id, "deadline": deadline}
             )
+
+        def send(op):
+            recorded = op.on_outcome
+
+            def on_outcome(outcome):
+                # Whatever the record did, this sub no longer writes out_dir.
+                try:
+                    recorded(outcome)
+                finally:
+                    self._start_next_sub(out_dir)
+
+            op = dataclasses.replace(op, on_outcome=on_outcome)
+            with self._pending_subs_lock:
+                waiting = self._busy_out_dirs.get(out_dir)
+                if waiting is not None:
+                    waiting.append((op.op_id, lambda: start(op)))
+                    return
+                self._busy_out_dirs[out_dir] = deque()
+                start(op)
 
         def record(outcome, down_hosts):
             item = {
@@ -571,12 +635,23 @@ class ContentOperationRunner:
             self.record_sub_result(item, cli_result("pubsub_sub", outcome))
 
         return _NativePlan(
-            paths={"out_dir": str(output_dir.resolve())},
+            paths={"out_dir": out_dir},
             deadline_s=NATIVE_SUB_DEADLINE_MS / 1000,
             record=record,
             slot=False,
-            then=park,
+            send=send,
         )
+
+    def _start_next_sub(self, out_dir):
+        """Start the oldest native sub waiting for ``out_dir`` now that the
+        sub ahead of it is recorded, or mark ``out_dir`` free."""
+        with self._pending_subs_lock:
+            waiting = self._busy_out_dirs[out_dir]
+            if waiting:
+                _, start = waiting.popleft()
+                start()
+            else:
+                del self._busy_out_dirs[out_dir]
 
     def _native_pub(self, event, host, uri, log_path):
         """Plan a pub with the deadline a cefpubfile run would get now.
@@ -671,10 +746,13 @@ class ContentOperationRunner:
             return float(self._pub_lifetime_by_uri[event["uri"]]) + 5.0
         return 30.0
 
+    def _sub_dir_path(self, host, uri):
+        """The directory a sub of ``uri`` on ``host`` writes, on both paths."""
+        return self._run_dir / f"{self._phase}_recvdir_h{host}_{safe_uri_label(uri)}"
+
     def _sub_output_dir(self, host, uri):
         """Create the sub's output directory, emptied of earlier sessions."""
-        label = safe_uri_label(uri)
-        output_dir = self._run_dir / f"{self._phase}_recvdir_h{host}_{label}"
+        output_dir = self._sub_dir_path(host, uri)
         output_dir.mkdir(parents=True, exist_ok=True)
         removed = clear_sub_output_artifacts(output_dir)
         if removed:
